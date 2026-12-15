@@ -200,8 +200,6 @@ class _Settings:
         self.reply_threshold = _num(get("reply_threshold", DEFAULT_REPLY_THRESHOLD), DEFAULT_REPLY_THRESHOLD, float)
         self.reply_window_seconds = _num(get("reply_window_seconds", 1800), 1800.0, float)
         self.reply_min_gap_seconds = _num(get("reply_min_gap_seconds", 10), 10.0, float)
-        scope = str(get("thread_scope", "any") or "any").strip().lower()
-        self.thread_scope = scope if scope in ("threaded", "flat") else "any"
         self.bot_names = [n.strip() for n in _strings(get("bot_names", ["athena"])) if n.strip()]
         self.mention_patterns = [
             p.strip() for p in _strings(get("mention_patterns", ["hey athena", "athena,"])) if p.strip()
@@ -587,9 +585,9 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             settings.slack_token_env,
         )
     logger.info(
-        "hermes-response-gate: mode=%s scope=%s decision=%s options=%s key=%s expertises=%s platforms=%s chats=%s "
+        "hermes-response-gate: mode=%s decision=%s options=%s key=%s expertises=%s platforms=%s chats=%s "
         "chime=%.2f fit=%.2f reply=%.2f reply_window=%.0fs context=%d thread + %d channel prompt_timeout=%.0fs options_count=%d",
-        settings.mode, settings.thread_scope, settings.model, settings.options_model, where, settings.expertises or "unrestricted",
+        settings.mode, settings.model, settings.options_model, where, settings.expertises or "unrestricted",
         sorted(settings.platforms) or "any", sorted(settings.chat_ids) or "any",
         settings.threshold, settings.fit_threshold, settings.reply_threshold,
         settings.reply_window_seconds, settings.recent_thread_messages,
@@ -831,15 +829,6 @@ def register(ctx):  # noqa: ANN001 - PluginContext
                 key, dropped_count,
             )
             return None
-
-        # Out-of-scope messages (wrong side of the thread/flat split) must be DROPPED at ingress,
-        # not passed through: a free-response channel would otherwise let the gateway answer them.
-        if settings.thread_scope == "threaded" and not is_threaded:
-            logger.info("hermes-response-gate: out-of-scope thread=%s scope=threaded flat message -> skip", key)
-            return {"action": "skip", "reason": "hermes-response-gate: out of scope (flat message, scope=threaded)"}
-        if settings.thread_scope == "flat" and is_threaded:
-            logger.info("hermes-response-gate: out-of-scope thread=%s scope=flat threaded message -> skip", key)
-            return {"action": "skip", "reason": "hermes-response-gate: out of scope (threaded message, scope=flat)"}
 
         if state.prompt_pending_remaining(key) > 0:
             # One of our prompts is still answerable. Resolve it when this message IS the answer;

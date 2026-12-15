@@ -32,10 +32,6 @@ config_schema:
     type: list
     default: []
     description: Chat ids the gate applies to. Empty = every chat on the listed platforms.
-  thread_scope:
-    type: str
-    default: any
-    description: "any | threaded (only replies inside a thread) | flat (only top-level, non-threaded messages)."
   expertises:
     type: list
     default: []
