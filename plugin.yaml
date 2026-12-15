@@ -1,9 +1,9 @@
 name: hermes-response-gate
-version: "7.0.0"
+version: "7.1.0"
 description: >-
   Thread-aware reply-mode gate with mention bypass, engagement detection, decision chain
   (gate -> borderline tie-break -> response style), and reactions.
-author: Athena (Hermes)
+author: NextGenContributions
 kind: standalone
 provides_hooks:
   - pre_gateway_dispatch
@@ -86,12 +86,12 @@ config_schema:
     description: Minimum seconds between direct replies in the same thread (suppresses rapid double-text bursts).
   bot_names:
     type: list
-    default: ["athena"]
-    description: Assistant names passed to the gate as hints for engagement detection (does not hard-bypass).
+    default: []
+    description: Assistant names passed to the gate and wake prompts as hints. Empty = the active Hermes profile name.
   mention_patterns:
     type: list
-    default: ["hey athena", "athena,"]
-    description: Case-insensitive phrases that hard-bypass the gate as deliberate mentions.
+    default: []
+    description: Case-insensitive phrases that hard-bypass the gate as deliberate mentions. Empty = derived from bot_names ("hey <name>", "<name>,").
   bot_user_id:
     type: str
     default: ""

@@ -133,8 +133,8 @@ When `mode == "prompt"`, `options_model` (for example, `deepseek/deepseek-v4.1-f
 | `reply_threshold` | `0.5` | Probability bar for `direct_reply` |
 | `reply_window_seconds` | `1800` | Window after engagement where direct replies are allowed |
 | `reply_min_gap_seconds` | `10` | Minimum seconds between direct replies in the same thread |
-| `bot_names` | `["athena"]` | Assistant names passed as hints for engagement detection |
-| `mention_patterns` | `["hey athena", "athena,"]` | Case-insensitive phrases that hard-bypass the gate |
+| `bot_names` | profile name | Assistant names passed as hints for engagement detection and used in wake prompts; empty = the active Hermes profile name (e.g. `metis`) |
+| `mention_patterns` | `["hey <name>", "<name>,"]` | Case-insensitive phrases that hard-bypass the gate; empty = derived from `bot_names` |
 | `bot_user_id` | `""` | Slack user ID so `<@USER_ID>` mentions bypass the gate |
 | `enable_reactions` | `true` | Add a reaction to the triggering message when engaging |
 | `reaction_emoji` | `eyes` | Slack reaction emoji name |

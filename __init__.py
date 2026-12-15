@@ -90,6 +90,32 @@ def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
 
 
+def _profile_name(ctx: Any) -> str:
+    """The active Hermes profile name — the default assistant name for this install.
+
+    Prefers ``ctx.profile_name`` (the host's own resolution: ``default`` or the
+    ``profiles/<name>`` id), then ``HERMES_PROFILE_NAME``/``HERMES_PROFILE``, then the
+    ``HERMES_HOME`` path itself. Works without a host context (unit tests, old hosts).
+    """
+    name = getattr(ctx, "profile_name", None)
+    if callable(name):
+        try:
+            name = name()
+        except Exception:  # noqa: BLE001 - identity lookup must never break registration
+            name = None
+    name = str(name or "").strip()
+    if name and name != "custom":
+        return name
+    for env_name in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            return value
+    home = _hermes_home()
+    if home.parent.name == "profiles" and home.name:
+        return home.name
+    return "default"
+
+
 def _as_text(value: Any) -> str:
     """Plain text of a message that may be a string or a multimodal content-part list."""
     if isinstance(value, str):
@@ -200,9 +226,13 @@ class _Settings:
         self.reply_threshold = _num(get("reply_threshold", DEFAULT_REPLY_THRESHOLD), DEFAULT_REPLY_THRESHOLD, float)
         self.reply_window_seconds = _num(get("reply_window_seconds", 1800), 1800.0, float)
         self.reply_min_gap_seconds = _num(get("reply_min_gap_seconds", 10), 10.0, float)
-        self.bot_names = [n.strip() for n in _strings(get("bot_names", ["athena"])) if n.strip()]
-        self.mention_patterns = [
-            p.strip() for p in _strings(get("mention_patterns", ["hey athena", "athena,"])) if p.strip()
+        self.profile_name = _profile_name(ctx)
+        configured_names = [n.strip() for n in _strings(get("bot_names", None)) if n.strip()]
+        self.bot_names = configured_names or ([self.profile_name] if self.profile_name else [])
+        configured_patterns = [p.strip() for p in _strings(get("mention_patterns", [])) if p.strip()]
+        # Empty = derive the deliberate-mention phrases from the bot's own name.
+        self.mention_patterns = configured_patterns or [
+            phrase for n in self.bot_names for phrase in (f"hey {n}", f"{n},")
         ]
         self.bot_user_id = str(get("bot_user_id", "") or "").strip()
         raw_react = get("enable_reactions", True)
@@ -223,6 +253,11 @@ class _Settings:
         self.log_path = Path(log_path).expanduser() if log_path else _hermes_home() / "logs" / "hermes-response-gate.jsonl"
         state_path = str(get("state_path", "") or "")
         self.state_path = Path(state_path).expanduser() if state_path else _PLUGIN_DIR / "thread-state.json"
+
+    @property
+    def bot_display_name(self) -> str:
+        """Name the wake prompts and gate hints call the assistant."""
+        return self.bot_names[0] if self.bot_names else self.profile_name
 
     @property
     def expertise_label(self) -> str:
@@ -327,10 +362,11 @@ def build_work_directive(
     author: str = "",
     chat_name: str = "",
     also_said: Optional[list[str]] = None,
-    bot_name: str = "Athena",
+    bot_name: str = "",
     style: str = STYLE_FULL,
 ) -> str:
     """The wake message the agent gets once a choice was picked: do that, in this thread."""
+    bot_name = bot_name or settings.bot_display_name
     meanwhile = ""
     if also_said:
         lines = "\n".join(f"- {item}" for item in also_said)
@@ -364,10 +400,11 @@ def build_reply_directive(
     trigger_text: str,
     author: str = "",
     chat_name: str = "",
-    bot_name: str = "Athena",
+    bot_name: str = "",
     style: str = STYLE_FULL,
 ) -> str:
     """The wake message for a direct in-thread reply (no options prompt)."""
+    bot_name = bot_name or settings.bot_display_name
     del decision
     style_note = STYLE_INSTRUCTIONS_TEXT.get(style, STYLE_INSTRUCTIONS_TEXT[STYLE_FULL])
     label = settings.expertise_label
@@ -441,6 +478,7 @@ async def send_direct_reply(
         trigger_text=trigger_text,
         author=str(getattr(source, "user_name", "") or getattr(source, "user_id", "") or ""),
         chat_name=str(getattr(source, "chat_name", "") or ""),
+        bot_name=settings.bot_display_name,
         style=style,
     )
     try:
@@ -540,6 +578,7 @@ async def offer_choice(
         author=str(getattr(source, "user_name", "") or getattr(source, "user_id", "") or ""),
         chat_name=str(getattr(source, "chat_name", "") or ""),
         also_said=state.take_pending_messages(key),
+        bot_name=settings.bot_display_name,
         style=style,
     )
     try:

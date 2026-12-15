@@ -221,7 +221,8 @@ class BuildRequestTest(unittest.TestCase):
         self.assertEqual(body["state"]["seconds_since_last_bot_activity"], 30.0)
         self.assertEqual(body["state"]["assistant_names"], ["athena"])
         self.assertEqual(body["state"]["addressed_phrases"], ["hey athena", "athena,"])
-        self.assertIn("herpie athena", body["questions"]["engaging"]["instructions"].lower())
+        self.assertIn("'athena'", body["questions"]["engaging"]["instructions"].lower())
+        self.assertNotIn("herpie", body["questions"]["engaging"]["instructions"].lower())
         self.assertTrue(body["state"]["assistant_recently_engaged"])
         self.assertTrue(body["state"]["reply_to_is_own_message"])
         self.assertEqual(body["questions"]["expertise_fit"]["type"], "noul")
@@ -1213,15 +1214,14 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertEqual(res["action"], "skip")
         self.assertEqual(len(module.evaluations), 1)
 
-        # mention_patterns: [] -> only reply_expected / <@bot_user_id> bypass
+        # mention_patterns omitted/empty -> derived from bot_names ("hey athena", "athena,")
         module2, hook2 = self._load(overrides={
             "bot_user_id": "UBOT1",
             "bot_names": ["athena"],
             "mention_patterns": [],
         })
-        res2 = asyncio.run(self._dispatch(hook2, _FakeEvent("hey athena what's our burn?"), gateway=gw))
-        self.assertEqual(res2["action"], "skip")
-        self.assertEqual(len(module2.evaluations), 1)
+        self.assertIsNone(asyncio.run(self._dispatch(hook2, _FakeEvent("hey athena what's our burn?"), gateway=gw)))
+        self.assertEqual(len(module2.evaluations), 0)
         self.assertIsNone(asyncio.run(self._dispatch(hook2, _FakeEvent("hey <@UBOT1> help"), gateway=gw)))
 
     def test_casual_name_drop_evaluated_by_gate_not_bypassed(self):
@@ -1707,6 +1707,86 @@ class OptionsTest(unittest.TestCase):
         self.assertEqual(options, ["Fact check this claim", "Research it"])
 
 
+class ProfileIdentityTest(unittest.TestCase):
+    """The default assistant name comes from the Hermes profile, never a hardcoded persona."""
+
+    def _module(self):
+        import importlib.util
+
+        plugin_dir = Path(__file__).resolve().parent.parent
+        spec = importlib.util.spec_from_file_location(
+            "hermes_response_gate_identity_test", plugin_dir / "__init__.py",
+            submodule_search_locations=[str(plugin_dir)],
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["hermes_response_gate_identity_test"] = module
+        self.addCleanup(lambda: sys.modules.pop("hermes_response_gate_identity_test", None))
+        spec.loader.exec_module(module)
+        return module
+
+    def _settings(self, module, *, profile="metis", config=None, ctx=None):
+        cfg = dict(config or {})
+
+        class Ctx:
+            profile_name = profile
+
+            def get_config(self, key, default=None):
+                return cfg.get(key, default)
+
+        return module._Settings(ctx if ctx is not None else Ctx())
+
+    def test_bot_name_defaults_to_profile_name(self):
+        module = self._module()
+        settings = self._settings(module, profile="metis")
+        self.assertEqual(settings.bot_names, ["metis"])
+        self.assertEqual(settings.bot_display_name, "metis")
+        self.assertEqual(settings.mention_patterns, ["hey metis", "metis,"])
+
+    def test_env_fallback_when_context_has_no_profile_name(self):
+        module = self._module()
+        ctx = type("C", (), {"get_config": staticmethod(lambda k, d=None: d)})()
+        with mock.patch.object(module, "_hermes_home", return_value=Path("/home/u/.hermes/profiles/metis")):
+            self.assertEqual(self._settings(module, ctx=ctx).bot_display_name, "metis")
+        with mock.patch.dict("os.environ", {"HERMES_PROFILE_NAME": "atlas"}, clear=False):
+            self.assertEqual(self._settings(module, ctx=ctx).bot_display_name, "atlas")
+
+    def test_explicit_settings_win(self):
+        module = self._module()
+        settings = self._settings(
+            module, profile="metis",
+            config={"bot_names": ["Metis", "M"], "mention_patterns": ["@metis"]},
+        )
+        self.assertEqual(settings.bot_names, ["Metis", "M"])
+        self.assertEqual(settings.bot_display_name, "Metis")
+        self.assertEqual(settings.mention_patterns, ["@metis"])
+
+    def test_wake_directives_use_profile_name_not_athena(self):
+        module = self._module()
+        settings = self._settings(module, profile="metis")
+        decision = gate.Decision(chime=True, latest_message="m", fit=0.9, chime_probability=0.9)
+        reply = module.build_reply_directive(
+            settings, decision, transcript="- A: hi", trigger_text="are you there?",
+        )
+        work = module.build_work_directive(
+            settings, decision, chosen="Fact check this claim", transcript="- A: hi", trigger_text="q",
+        )
+        for text in (reply, work):
+            self.assertIn("You are metis", text)
+            self.assertNotIn("Athena", text)
+
+    def test_engaging_instructions_use_configured_names(self):
+        body = gate.build_request("m", latest_message="hi", assistant_names=["metis"])
+        self.assertIn("'metis'", body["questions"]["engaging"]["instructions"].lower())
+        default_body = gate.build_request("m", latest_message="hi")
+        self.assertNotIn("athena", default_body["questions"]["engaging"]["instructions"].lower())
+
+    def test_no_hardcoded_athena_in_runtime_files(self):
+        plugin_dir = Path(__file__).resolve().parent.parent
+        for name in ("__init__.py", "gate.py", "prompt.py", "options.py", "threads.py", "cli.py", "plugin.yaml"):
+            source = (plugin_dir / name).read_text(encoding="utf-8")
+            self.assertNotIn("athena", source.lower(), f"hardcoded assistant name in {name}")
+
+
 class ExpertisesGeneralizationTest(unittest.TestCase):
     def test_empty_expertises_is_unrestricted_and_engages(self):
         for value in ([], None):
@@ -1783,7 +1863,7 @@ class ExpertisesGeneralizationTest(unittest.TestCase):
     def test_plugin_yaml_cli_and_harness_use_expertises(self):
         plugin_dir = Path(__file__).resolve().parent.parent
         manifest_text = (plugin_dir / "plugin.yaml").read_text()
-        self.assertRegex(manifest_text, r'(?m)^version:\s*"?7\.0\.0"?\s*$')
+        self.assertRegex(manifest_text, r'(?m)^version:\s*"?7\.1\.0"?\s*$')
         self.assertRegex(manifest_text, r"(?m)^  expertises:\s*$")
         self.assertNotRegex(manifest_text, r"(?m)^  expertise:\s*$")
         self.assertRegex(manifest_text, r"(?ms)^  expertises:\n\s+type:\s*list\n\s+default:\s*\[\]")
