@@ -4,10 +4,11 @@ The static list ("Fact check this claim" and friends) is only a fallback now: gi
 recent conversation and the trigger message, a chat model writes four short, concrete
 actions the thread could ask the assistant to take *right now*.
 
-Model: ``deepseek/deepseek-v4.1-flash-1017`` through the same OpenRouter key as the
-decision model (its reasoning tokens count against ``max_tokens``, so the budget is
-generous). Any failure — timeout, bad JSON, fewer than two usable options — falls back to
-the configured list and says so in the log; a prompt is never blocked by this step.
+Model: configured via ``options_model`` (for example ``deepseek/deepseek-v4.1-flash-1017``)
+through the same OpenRouter key as the decision model (its reasoning tokens count
+against ``max_tokens``, so the budget is generous). Any failure — timeout, bad JSON,
+fewer than two usable options — falls back to the configured list and says so in the
+log; a prompt is never blocked by this step.
 """
 
 from __future__ import annotations
@@ -23,8 +24,8 @@ MAX_OPTION_CHARS = 60
 MIN_OPTIONS = 2
 
 _SYSTEM = (
-    "You write the option list for a one-click offer in a Slack thread. The assistant's "
-    "expertise is {expertise}. Given the recent conversation and the newest message, write "
+    "You write the option list for a one-click offer in a Slack thread. {domain_sentence} "
+    "Given the recent conversation and the newest message, write "
     "exactly {count} short actions the people in the thread could ask the assistant to take "
     "right now. Rules: 2-6 words each, verb first, concrete and specific to this conversation "
     "(name the number, company, metric or artefact involved where you can); mix checking a "
@@ -121,7 +122,7 @@ def draft_options(
     *,
     conversation: str,
     trigger: str,
-    expertise: str,
+    expertises: Optional[list[str]] = None,
     model: str = DEFAULT_OPTIONS_MODEL,
     base_url: str = "https://openrouter.ai",
     api_key: str = "",
@@ -137,10 +138,16 @@ def draft_options(
         return configured, "config", None
     if not api_key:
         return fallback_options(configured, count), "fallback:no-key", None
+    areas = [str(item).strip() for item in (expertises or []) if str(item).strip()]
+    domain_sentence = (
+        f"The assistant's configured areas are: {', '.join(areas)}."
+        if areas
+        else "The assistant is a generalist with no domain restriction."
+    )
     body = {
         "model": model,
         "messages": [
-            {"role": "system", "content": _SYSTEM.format(expertise=expertise, count=count)},
+            {"role": "system", "content": _SYSTEM.format(domain_sentence=domain_sentence, count=count)},
             {"role": "user", "content": _USER.format(conversation=conversation or "(no history)", trigger=trigger)},
         ],
         "temperature": 0.3,

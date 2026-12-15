@@ -1,5 +1,5 @@
 name: hermes-response-gate
-version: "6.5.0"
+version: "7.0.0"
 description: >-
   Thread-aware reply-mode gate with mention bypass, engagement detection, decision chain
   (gate -> borderline tie-break -> response style), and reactions.
@@ -32,13 +32,13 @@ config_schema:
     type: list
     default: []
     description: Chat ids the gate applies to. Empty = every chat on the listed platforms.
-  expertise:
-    type: str
-    default: Finance
-    description: The hardcoded expertise the decision model weighs the thread against.
+  expertises:
+    type: list
+    default: []
+    description: Topic names or areas the assistant is expected to be useful in. Empty = unrestricted (engage on any topic where the assistant adds value).
   chime_question:
     type: str
-    default: Finance looks relevant in this thread — what would be most useful?
+    default: I can help with this thread — what would be most useful?
     description: Question text of the choice prompt.
   chime_options:
     type: list

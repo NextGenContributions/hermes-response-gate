@@ -1,15 +1,16 @@
-"""``hermes-response-gate`` — a thread-aware Finance chime-in gate for Hermes.
+"""``hermes-response-gate`` — a thread-aware chime-in gate for Hermes.
 
 Per inbound message in a configured chat:
 
 1. Pull the recent conversation: thread replies **plus** recent channel messages (Slack
    Web API), so the decision model always sees the conversation, not one orphan line.
-2. Ask an OpenRouter **Decisions** model (``typesafe/jev-1.14``) two questions: does the
-   hardcoded expertise (prototype: **Finance**) fit this conversation, and is it worth
-   speaking up now. **Every message is decided** — no time-based muting at all.
-3. Chime in: a chat model (``deepseek/deepseek-v4.1-flash-1017``) drafts the offer's
-   options for *this* conversation, the plugin posts them as the choice prompt (gateway
-   clarify card: buttons on Slack) and wakes the agent only when someone picks one.
+2. Ask a Decisions model (via the OpenAI-compatible Decisions API) whether the assistant's
+   configured areas of expertise (or general helpfulness when unrestricted) fit this
+   conversation, and whether it is worth speaking up now. **Every message is decided** —
+   no time-based muting at all.
+3. Chime in: a chat model drafts the offer's options for *this* conversation, the plugin
+   posts them as the choice prompt (gateway clarify card: buttons on Slack) and wakes the
+   agent only when someone picks one.
 4. Otherwise ``{"action": "skip"}`` — dropped at ingress: no agent turn, no tokens, no reply.
 
 While a prompt is open in a thread the card stays answerable: an answer-shaped message
@@ -42,7 +43,6 @@ from typing import Any, Optional
 from .gate import (
     ADDRESSED_INTENTS,
     DEFAULT_ENGAGING_THRESHOLD,
-    DEFAULT_EXPERTISE,
     DEFAULT_MODEL,
     DEFAULT_REPLY_THRESHOLD,
     DEFAULT_THRESHOLD,
@@ -52,6 +52,7 @@ from .gate import (
     STYLE_FULL,
     STYLE_INSTRUCTIONS_TEXT,
     Gate,
+    normalize_expertises,
     resolve_api_key,
 )
 from .options import DEFAULT_OPTIONS_MODEL, draft_options
@@ -60,7 +61,7 @@ from .threads import ThreadState, fetch_context, resolve_slack_token, thread_key
 
 logger = logging.getLogger("hermes_plugins.hermes_response_gate")  # "hermes_plugins" prefix => gateway.log
 
-DEFAULT_CHIME_QUESTION = "Finance looks relevant in this thread — what would be most useful?"
+DEFAULT_CHIME_QUESTION = "I can help with this thread — what would be most useful?"
 DEFAULT_CHIME_OPTIONS = [
     "Fact check this claim",
     "Conduct a deep research on the topic",
@@ -178,7 +179,16 @@ class _Settings:
         self.platforms = {item.lower() for item in _strings(get("platforms", ["slack"]))}
         self.chat_ids = set(_strings(get("chat_ids", [])))
         self.mode = str(get("mode", "chime") or "chime").strip().lower()
-        self.expertise = str(get("expertise", DEFAULT_EXPERTISE) or DEFAULT_EXPERTISE)
+        raw_expertises = get("expertises", None)
+        raw_legacy = get("expertise", None)
+        self._deprecated_expertise_used = False
+        if raw_expertises is not None:
+            self.expertises = normalize_expertises(raw_expertises)
+        elif raw_legacy is not None and str(raw_legacy).strip():
+            self.expertises = normalize_expertises(raw_legacy)
+            self._deprecated_expertise_used = True
+        else:
+            self.expertises = []
         self.chime_question = str(get("chime_question", DEFAULT_CHIME_QUESTION) or DEFAULT_CHIME_QUESTION)
         self.chime_options = _strings(get("chime_options", DEFAULT_CHIME_OPTIONS)) or list(DEFAULT_CHIME_OPTIONS)
         self.options_count = _num(get("options_count", 4), 4, int)
@@ -213,6 +223,10 @@ class _Settings:
         self.log_path = Path(log_path).expanduser() if log_path else _hermes_home() / "logs" / "hermes-response-gate.jsonl"
         state_path = str(get("state_path", "") or "")
         self.state_path = Path(state_path).expanduser() if state_path else _PLUGIN_DIR / "thread-state.json"
+
+    @property
+    def expertise_label(self) -> str:
+        return ", ".join(self.expertises) if self.expertises else "general"
 
     @property
     def fail_open(self) -> bool:
@@ -322,8 +336,9 @@ def build_work_directive(
         lines = "\n".join(f"- {item}" for item in also_said)
         meanwhile = f"\nWhile the prompt was open the thread also said:\n{lines}\n"
     style_note = STYLE_INSTRUCTIONS_TEXT.get(style, STYLE_INSTRUCTIONS_TEXT[STYLE_FULL])
+    label = settings.expertise_label
     return (
-        f"[hermes-response-gate gate · {settings.expertise} chime-in accepted]\n"
+        f"[hermes-response-gate gate · {label} chime-in accepted]\n"
         f"Someone in this Slack thread just picked your offer: \"{chosen}\".\n"
         f"You are {bot_name}, replying in the thread. Do that one thing now, grounded in the "
         f"conversation below, and answer in this thread.\n\n"
@@ -337,7 +352,7 @@ def build_work_directive(
         f"Recent conversation (oldest → newest):\n{transcript or '(no earlier messages fetched)'}\n\n"
         f"Trigger message from {author or 'a participant'}: \"{trigger_text}\"\n"
         f"{f'Chat: {chat_name}' if chat_name else ''}\n"
-        f"Gate note: {settings.expertise} chime-in; decision model {settings.model}."
+        f"Gate note: {label} chime-in; decision model {settings.model}."
     )
 
 
@@ -355,9 +370,11 @@ def build_reply_directive(
     """The wake message for a direct in-thread reply (no options prompt)."""
     del decision
     style_note = STYLE_INSTRUCTIONS_TEXT.get(style, STYLE_INSTRUCTIONS_TEXT[STYLE_FULL])
+    label = settings.expertise_label
+    topic_phrase = f"an active {label} conversation" if settings.expertises else "an active conversation"
     return (
-        f"[hermes-response-gate gate · {settings.expertise} direct reply]\n"
-        f"You are {bot_name}, continuing an active {settings.expertise} conversation in this Slack thread.\n"
+        f"[hermes-response-gate gate · {label} direct reply]\n"
+        f"You are {bot_name}, continuing {topic_phrase} in this Slack thread.\n"
         f"Answer the newest message directly in this thread, grounded in the conversation below.\n\n"
         f"Rules:\n"
         f"- Reply directly. Do not post an options list, do not ask \"what would you like\", and do not offer choices.\n"
@@ -368,7 +385,7 @@ def build_reply_directive(
         f"Recent conversation (oldest → newest):\n{transcript or '(no earlier messages fetched)'}\n\n"
         f"Newest message from {author or 'a participant'}: \"{trigger_text}\"\n"
         f"{f'Chat: {chat_name}' if chat_name else ''}\n"
-        f"Gate note: {settings.expertise} direct reply; decision model {settings.model}."
+        f"Gate note: {label} direct reply; decision model {settings.model}."
     )
 
 
@@ -538,13 +555,15 @@ async def offer_choice(
 def register(ctx):  # noqa: ANN001 - PluginContext
     """Wire the thread gate into the gateway."""
     settings = _Settings(ctx)
+    if settings._deprecated_expertise_used:
+        logger.warning("hermes-response-gate: setting 'expertise' is deprecated; use 'expertises' (list)")
     api_key, where = resolve_api_key(settings.api_key_env, hermes_home=_hermes_home())
     slack_token = resolve_slack_token(settings.slack_token_env, hermes_home=_hermes_home())
     gate = Gate(
         model=settings.model,
         base_url=settings.base_url,
         api_key=api_key or "",
-        expertise=settings.expertise,
+        expertises=settings.expertises,
         threshold=settings.threshold,
         fit_threshold=settings.fit_threshold,
         engaging_threshold=settings.engaging_threshold,
@@ -566,9 +585,9 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             settings.slack_token_env,
         )
     logger.info(
-        "hermes-response-gate: mode=%s decision=%s options=%s key=%s expertise=%s platforms=%s chats=%s "
+        "hermes-response-gate: mode=%s decision=%s options=%s key=%s expertises=%s platforms=%s chats=%s "
         "chime=%.2f fit=%.2f reply=%.2f reply_window=%.0fs context=%d thread + %d channel prompt_timeout=%.0fs options_count=%d",
-        settings.mode, settings.model, settings.options_model, where, settings.expertise,
+        settings.mode, settings.model, settings.options_model, where, settings.expertises or "unrestricted",
         sorted(settings.platforms) or "any", sorted(settings.chat_ids) or "any",
         settings.threshold, settings.fit_threshold, settings.reply_threshold,
         settings.reply_window_seconds, settings.recent_thread_messages,
@@ -651,16 +670,16 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             if callable(getattr(gate, "log", None)):
                 gate.log(decision)
             logger.info(
-                "hermes-response-gate: mode=silent thread=%s fit=%.2f chime=%.2f reply=%.2f topic=%s %s latency=%sms (expertise=%s)",
+                "hermes-response-gate: mode=silent thread=%s fit=%.2f chime=%.2f reply=%.2f topic=%s %s latency=%sms (expertises=%s)",
                 key, decision.fit or 0.0, decision.chime_probability or 0.0,
                 decision.direct_reply_probability or 0.0, decision.topic or "-",
-                context_note, decision.latency_ms, settings.expertise,
+                context_note, decision.latency_ms, settings.expertises or "unrestricted",
             )
             return {
                 "action": "skip",
                 "reason": (
                     f"hermes-response-gate: fit={decision.fit:.2f} chime={decision.chime_probability:.2f} "
-                    f"topic={decision.topic or 'n/a'} ({settings.expertise}, {transcript_messages} msgs)"
+                    f"topic={decision.topic or 'n/a'} ({settings.expertise_label}, {transcript_messages} msgs)"
                 ),
             }
 
@@ -707,7 +726,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             ))
             return {
                 "action": "skip",
-                "reason": f"hermes-response-gate: direct {settings.expertise} reply",
+                "reason": f"hermes-response-gate: direct {settings.expertise_label} reply",
             }
 
         _spawn(_fire_reaction(adapter=adapter, source=source, event=event, settings=settings, key=key))
@@ -715,7 +734,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             draft_options,
             conversation=transcript,
             trigger=text,
-            expertise=settings.expertise,
+            expertises=settings.expertises,
             model=settings.options_model,
             base_url=settings.base_url,
             api_key=api_key or "",
@@ -753,7 +772,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
         ))
         return {
             "action": "skip",
-            "reason": f"hermes-response-gate: offering {settings.expertise} help ({options_source}, {len(options)} options)",
+            "reason": f"hermes-response-gate: offering {settings.expertise_label} help ({options_source}, {len(options)} options)",
         }
 
     async def _cancel_open_prompt(gateway: Any, source: Any, key: str, *, notice: str = "Dismissed") -> int:

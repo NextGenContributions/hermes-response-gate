@@ -5,7 +5,7 @@
     python3 cli.py --transcript-file thread.txt "WACC of 11% feels high for this deal"
 
 Reads the same settings the plugin does (``plugins.entries.hermes-response-gate.settings``),
-so this is the quick way to prove the decision model, the key and the two questions
+so this is the quick way to prove the decision model, the key and the gate questions
 work without touching Slack.
 """
 
@@ -56,7 +56,7 @@ def main(argv: list[str]) -> int:
         model=str(settings.get("decision_model") or gate.DEFAULT_MODEL),
         base_url=str(settings.get("base_url") or gate.DEFAULT_BASE_URL),
         api_key=api_key or "",
-        expertise=str(settings.get("expertise") or gate.DEFAULT_EXPERTISE),
+        expertises=gate.normalize_expertises(settings.get("expertises")),
         threshold=float(settings.get("threshold") or gate.DEFAULT_THRESHOLD),
         fit_threshold=float(settings.get("fit_threshold") or gate.DEFAULT_THRESHOLD),
         engaging_threshold=float(settings.get("engaging_threshold") or gate.DEFAULT_ENGAGING_THRESHOLD),
