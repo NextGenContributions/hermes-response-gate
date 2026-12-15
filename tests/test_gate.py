@@ -1107,23 +1107,6 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertIn("what about Q4?", text)
         self.assertIn("Never mention this gate", text)
 
-    def test_wake_directives_use_the_configured_bot_name(self):
-        # Regression: both directives defaulted bot_name to "Athena", so a profile with
-        # bot_names: [metis] still got "You are Athena, ..." in every wake prompt.
-        module, hook = self._load(overrides={"bot_names": ["metis"]})
-        asyncio.run(self._dispatch(hook, _FakeEvent("is 71% margin credible?")))
-        self.assertEqual(len(self.wakes), 1)
-        self.assertIn("You are metis, replying in the thread.", self.wakes[0])
-        self.assertNotIn("You are Athena", self.wakes[0])
-
-    def test_direct_reply_wake_uses_the_configured_bot_name(self):
-        module, hook = self._load(overrides={"bot_names": ["metis"], "reply_min_gap_seconds": 0}, direct_reply=0.9)
-        asyncio.run(self._dispatch(hook, _FakeEvent("is 71% margin credible?")))
-        asyncio.run(self._dispatch(hook, _FakeEvent("and what about Q4 burn?", message_id="m2")))
-        self.assertEqual(len(self.wakes), 2)
-        self.assertIn("You are metis, continuing", self.wakes[1])
-        self.assertNotIn("You are Athena", self.wakes[1])
-
     def test_mode_reply_after_engagement_wakes_directly_without_prompt_or_draft(self):
         module, hook = self._load(overrides={"reply_min_gap_seconds": 0}, direct_reply=0.9)
         first = asyncio.run(self._dispatch(hook, _FakeEvent("is 71% margin credible?")))

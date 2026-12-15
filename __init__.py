@@ -443,7 +443,6 @@ async def send_direct_reply(
         trigger_text=trigger_text,
         author=str(getattr(source, "user_name", "") or getattr(source, "user_id", "") or ""),
         chat_name=str(getattr(source, "chat_name", "") or ""),
-        bot_name=(settings.bot_names[0] if getattr(settings, "bot_names", None) else "Athena"),
         style=style,
     )
     try:
@@ -543,7 +542,6 @@ async def offer_choice(
         author=str(getattr(source, "user_name", "") or getattr(source, "user_id", "") or ""),
         chat_name=str(getattr(source, "chat_name", "") or ""),
         also_said=state.take_pending_messages(key),
-        bot_name=(settings.bot_names[0] if getattr(settings, "bot_names", None) else "Athena"),
         style=style,
     )
     try:
