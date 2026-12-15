@@ -1,0 +1,146 @@
+name: hermes-response-gate
+version: "6.5.0"
+description: >-
+  Thread-aware reply-mode gate with mention bypass, engagement detection, decision chain
+  (gate -> borderline tie-break -> response style), and reactions.
+author: Athena (Hermes)
+kind: standalone
+provides_hooks:
+  - pre_gateway_dispatch
+config_schema:
+  mode:
+    type: str
+    default: chime
+    description: "chime (gate active) | off (behave exactly as if the plugin were not installed)."
+  decision_model:
+    type: str
+    default: typesafe/jev-1.14
+    description: OpenRouter Decisions model id (must support output_modalities=decisions).
+  base_url:
+    type: str
+    default: https://openrouter.ai
+    description: OpenRouter base URL; the decisions path is appended to it.
+  api_key_env:
+    type: str
+    default: OPENROUTER_API_KEY
+    description: Env var (or ~/.hermes/.env entry) holding the OpenRouter API key.
+  platforms:
+    type: list
+    default: ["slack"]
+    description: Platform names the gate applies to.
+  chat_ids:
+    type: list
+    default: []
+    description: Chat ids the gate applies to. Empty = every chat on the listed platforms.
+  expertise:
+    type: str
+    default: Finance
+    description: The hardcoded expertise the decision model weighs the thread against.
+  chime_question:
+    type: str
+    default: Finance looks relevant in this thread — what would be most useful?
+    description: Question text of the choice prompt.
+  chime_options:
+    type: list
+    default: ["Fact check this claim", "Conduct a deep research on the topic", "Give your opinion about this", "Implement a draft"]
+    description: FALLBACK options only. The prompt's options are drafted per conversation by options_model; these are used when that call fails.
+  options_model:
+    type: str
+    default: deepseek/deepseek-v4.1-flash-1017
+    description: OpenRouter chat model that drafts the prompt options from the recent conversation.
+  options_count:
+    type: int
+    default: 4
+    description: How many options to ask the drafter for (the chat adds its own free-text "Other" row).
+  options_max_tokens:
+    type: int
+    default: 2000
+    description: Token budget for the drafter (its reasoning tokens count too).
+  options_timeout_seconds:
+    type: int
+    default: 20
+    description: HTTP timeout for one options draft.
+  threshold:
+    type: float
+    default: 0.5
+    description: Probability at or above which "chime_in" counts as a yes.
+  fit_threshold:
+    type: float
+    default: 0.5
+    description: Probability at or above which "expertise_fit" counts as a yes.
+  engaging_threshold:
+    type: float
+    default: 0.5
+    description: Probability at or above which "engaging" counts as talking to the assistant (bypasses fit veto).
+  reply_threshold:
+    type: float
+    default: 0.5
+    description: Probability at or above which "direct_reply" chooses direct reply (when recently engaged).
+  reply_window_seconds:
+    type: int
+    default: 1800
+    description: Seconds after an answered prompt or direct reply during which direct replies are allowed.
+  reply_min_gap_seconds:
+    type: int
+    default: 10
+    description: Minimum seconds between direct replies in the same thread (suppresses rapid double-text bursts).
+  bot_names:
+    type: list
+    default: ["athena"]
+    description: Assistant names passed to the gate as hints for engagement detection (does not hard-bypass).
+  mention_patterns:
+    type: list
+    default: ["hey athena", "athena,"]
+    description: Case-insensitive phrases that hard-bypass the gate as deliberate mentions.
+  bot_user_id:
+    type: str
+    default: ""
+    description: Slack user id of the bot (e.g. U12345) so <@U12345> mentions bypass the gate.
+  enable_reactions:
+    type: bool
+    default: true
+    description: Add a fire-and-forget reaction to the triggering message when engaging (prompt or reply).
+  reaction_emoji:
+    type: str
+    default: eyes
+    description: Slack reaction emoji name added when engaging (e.g. eyes).
+  prompt_timeout_seconds:
+    type: int
+    default: 300
+    description: How long the choice prompt stays answerable (the global clarify timeout is only 90s). A message that is not an answer is held, not treated as a dismissal.
+  recent_thread_messages:
+    type: int
+    default: 30
+    description: Thread replies fetched for context (newest kept).
+  recent_channel_messages:
+    type: int
+    default: 30
+    description: Recent channel messages fetched alongside the thread (Slack Web API).
+  slack_token_env:
+    type: str
+    default: SLACK_BOT_TOKEN
+    description: Env var (or ~/.hermes/.env entry) with the bot token used to read conversation history.
+  max_transcript_chars:
+    type: int
+    default: 6000
+    description: Conversation characters handed to the decision model and the agent.
+  fail_mode:
+    type: str
+    default: open
+    description: "open (model error -> leave the message alone) | closed (model error -> stay silent)."
+  bypass_prefixes:
+    type: list
+    default: ["/"]
+    description: Message prefixes that always pass (slash commands must keep working).
+  timeout_seconds:
+    type: int
+    default: 10
+    description: HTTP timeout for one decision call.
+  log_path:
+    type: str
+    default: ""
+    description: Decision log (JSONL). Empty = <hermes home>/logs/hermes-response-gate.jsonl.
+  state_path:
+    type: str
+    default: ""
+    description: Per-thread memory (offers, cooldown). Empty = <plugin dir>/thread-state.json.
