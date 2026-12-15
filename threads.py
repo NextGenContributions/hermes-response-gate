@@ -129,6 +129,21 @@ def _dedupe_sorted(*groups: list[dict[str, Any]], exclude_ts: str = "") -> list[
     return [seen[ts] for ts in sorted(seen, key=lambda value: float(value or 0))]
 
 
+def profile_reply_in_thread(adapter: Any) -> bool:
+    """The Slack adapter's own ``extra.reply_in_thread`` for this profile (default true)."""
+    config = getattr(adapter, "config", None)
+    extra = getattr(config, "extra", None)
+    if isinstance(extra, dict):
+        return bool(extra.get("reply_in_thread", True))
+    return True
+
+
+def is_top_level(thread_ts: str, trigger_ts: str) -> bool:
+    """True for a channel-level message: no thread, or the synthetic root ts the adapter
+    sets for a top-level post when ``reply_in_thread`` is true."""
+    return not thread_ts or not trigger_ts or thread_ts == trigger_ts
+
+
 def slack_context(
     token: str,
     *,
@@ -138,8 +153,13 @@ def slack_context(
     thread_limit: int = DEFAULT_LIMIT,
     channel_limit: int = DEFAULT_LIMIT,
     timeout: float = 8.0,
+    reply_in_thread: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """``(messages, notes)`` — thread replies + recent channel messages, merged.
+    """``(messages, notes)`` — context shaped by the profile's reply placement.
+
+    - real thread (``thread_ts != trigger_ts``): thread replies only, no channel tail.
+    - top-level with ``reply_in_thread`` true: nothing — the gate judges the trigger alone.
+    - top-level with ``reply_in_thread`` false: recent channel messages only.
 
     ``notes`` records what each request returned so a failure is visible in the log instead
     of silently shrinking the model's context (the first live run's transcript was empty
@@ -148,7 +168,14 @@ def slack_context(
     notes: list[str] = []
     replies: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
-    if thread_ts:
+    top_level = is_top_level(thread_ts, trigger_ts)
+    if top_level:
+        if reply_in_thread:
+            return [], ["top_level_single"]
+        thread_limit = 0
+    else:
+        channel_limit = 0
+    if thread_ts and thread_limit > 0:
         try:
             payload = _slack_get("conversations.replies", token, timeout, channel=channel, ts=thread_ts,
                                  limit=thread_limit, inclusive="true")
@@ -164,7 +191,9 @@ def slack_context(
             notes.append(f"history={len(history)}")
         except Exception as exc:  # noqa: BLE001 - context is best-effort
             notes.append(f"history_failed={exc}")
-    return _dedupe_sorted(replies, history, exclude_ts=trigger_ts)[-max(thread_limit, channel_limit):], notes
+    limit = max(thread_limit, channel_limit)
+    merged = _dedupe_sorted(replies, history, exclude_ts=trigger_ts) if limit > 0 else []
+    return (merged[-limit:] if limit > 0 else []), notes
 
 
 async def fetch_context(
@@ -175,8 +204,13 @@ async def fetch_context(
     thread_limit: int = DEFAULT_LIMIT,
     channel_limit: int = DEFAULT_LIMIT,
     max_chars: int = DEFAULT_MAX_CHARS,
+    reply_in_thread: Optional[bool] = None,
 ) -> tuple[str, int, str]:
     """``(transcript, message_count, source)`` for the conversation behind ``event``.
+
+    Context depth follows the profile's ``reply_in_thread``: a top-level message in a
+    thread-mode profile is judged alone; in a flat-mode profile it carries the recent
+    channel tail; a real thread always carries the thread's own messages.
 
     Source is ``slack_api`` (normal), ``adapter`` (no token: the Slack adapter's own fetch),
     ``reply_to`` (last resort) or ``none``. Never raises.
@@ -189,6 +223,10 @@ async def fetch_context(
         or str(getattr(event, "reply_to_message_id", "") or "")
         or trigger_ts
     )
+    if reply_in_thread is None:
+        reply_in_thread = profile_reply_in_thread(adapter)
+    if is_top_level(thread_ts, trigger_ts) and reply_in_thread:
+        return "", 0, "slack_api:top_level_single"
     lines: list[str] = []
     origin = "none"
 
@@ -198,6 +236,7 @@ async def fetch_context(
                 slack_context,
                 token, channel=channel, thread_ts=thread_ts, trigger_ts=trigger_ts,
                 thread_limit=thread_limit, channel_limit=channel_limit,
+                reply_in_thread=reply_in_thread,
             )
             lines = [line for line in (format_message(m) for m in messages) if line]
             if lines:

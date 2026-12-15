@@ -565,9 +565,9 @@ class _Event:
 
 
 class SlackContextTest(unittest.TestCase):
-    """The transcript the decision model sees: thread replies + recent channel messages."""
+    """The transcript the decision model sees, shaped by the profile's reply_in_thread."""
 
-    def test_merges_thread_and_channel_history_oldest_first(self):
+    def test_real_thread_uses_thread_replies_only(self):
         replies = {"ok": True, "messages": [
             {"ts": "1.0", "user": "U1", "text": "we want to reach 10M ARR"},
             {"ts": "2.0", "user": "U2", "text": "no clue how"},
@@ -577,21 +577,67 @@ class SlackContextTest(unittest.TestCase):
             {"ts": "4.0", "user": "U1", "text": "this is the trigger"},
             {"ts": "3.0", "bot_id": "B9", "username": "finbot", "text": "runway 14 months"},
         ]}
+        calls = []
 
         def fake(method, token, timeout, **params):
+            calls.append(method)
             return replies if method == "conversations.replies" else history
 
         with mock.patch.object(threads, "_slack_get", fake):
             text, count, origin = asyncio.run(threads.fetch_context(
                 None, _Event(message_id="4.0"), token="xoxb-test", thread_limit=10, channel_limit=10,
             ))
-        self.assertEqual(count, 3)
+        self.assertEqual(count, 2)
+        self.assertEqual(calls, ["conversations.replies"])  # channel tail never leaks into a thread
         self.assertIn("slack_api", origin)
         lines = text.splitlines()
-        self.assertTrue(lines[0].startswith("- ")) 
+        self.assertTrue(lines[0].startswith("- "))
         self.assertIn("10M ARR", lines[0])          # oldest first
-        self.assertIn("finbot (bot)", text)          # bot participants included
+        self.assertNotIn("finbot (bot)", text)
         self.assertNotIn("this is the trigger", text)  # the trigger is judged, not re-fed
+
+    def test_top_level_thread_mode_fetches_nothing(self):
+        calls = []
+
+        def fake(method, token, timeout, **params):
+            calls.append(method)
+            return {"ok": True, "messages": []}
+
+        # default profile: reply_in_thread true; adapter sets thread_id == message ts (or None)
+        with mock.patch.object(threads, "_slack_get", fake):
+            text, count, origin = asyncio.run(threads.fetch_context(
+                None, _Event(message_id="4.0", thread_id="4.0"), token="xoxb-test",
+            ))
+        self.assertEqual((text, count), ("", 0))
+        self.assertEqual(origin, "slack_api:top_level_single")
+        self.assertEqual(calls, [])
+
+    def test_top_level_flat_mode_uses_channel_history_only(self):
+        history = {"ok": True, "messages": [
+            {"ts": "3.0", "user": "U1", "text": "we want to reach 10M ARR"},
+            {"ts": "3.5", "bot_id": "B9", "username": "finbot", "text": "runway 14 months"},
+            {"ts": "4.0", "user": "U1", "text": "this is the trigger"},
+        ]}
+        calls = []
+
+        class FlatAdapter:
+            config = type("C", (), {"extra": {"reply_in_thread": False}})()
+
+        def fake(method, token, timeout, **params):
+            calls.append(method)
+            return history
+
+        with mock.patch.object(threads, "_slack_get", fake):
+            text, count, origin = asyncio.run(threads.fetch_context(
+                FlatAdapter(), _Event(message_id="4.0", thread_id=""), token="xoxb-test",
+                thread_limit=10, channel_limit=10,
+            ))
+        self.assertEqual(count, 2)
+        self.assertEqual(calls, ["conversations.history"])
+        self.assertIn("10M ARR", text)
+        self.assertIn("finbot (bot)", text)
+        self.assertNotIn("this is the trigger", text)
+        self.assertIn("slack_api", origin)
 
     def test_clips_to_the_newest_characters(self):
         messages = [{"ts": f"{i}.0", "user": "U1", "text": f"message {i} " + "x" * 40} for i in range(1, 20)]
