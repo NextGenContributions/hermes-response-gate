@@ -1224,6 +1224,26 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertEqual(len(module2.evaluations), 1)
         self.assertIsNone(asyncio.run(self._dispatch(hook2, _FakeEvent("hey <@UBOT1> help"), gateway=gw)))
 
+    def test_thread_scope_excludes_other_kind_of_message(self):
+        gw = _FakeGateway()
+        # threaded-only bot drops flat messages (thread_id == message_id or empty)
+        module, hook = self._load(overrides={"thread_scope": "threaded", "bot_names": ["athena"]})
+        flat = _FakeEvent("metis u there?", thread_id="m-flat", message_id="m-flat")
+        res = asyncio.run(self._dispatch(hook, flat, gateway=gw))
+        self.assertEqual(res["action"], "skip")
+        self.assertEqual(module.evaluations, [])
+        in_thread = _FakeEvent("still there?", thread_id="m-root", message_id="m-reply")
+        self.assertIsNotNone(asyncio.run(self._dispatch(hook, in_thread, gateway=gw)))
+        self.assertEqual(len(module.evaluations), 1)
+
+        # flat-only bot drops messages inside a thread
+        module2, hook2 = self._load(overrides={"thread_scope": "flat", "bot_names": ["metis"]})
+        res2 = asyncio.run(self._dispatch(hook2, in_thread, gateway=gw))
+        self.assertEqual(res2["action"], "skip")
+        self.assertEqual(module2.evaluations, [])
+        self.assertIsNotNone(asyncio.run(self._dispatch(hook2, flat, gateway=gw)))
+        self.assertEqual(len(module2.evaluations), 1)
+
     def test_casual_name_drop_evaluated_by_gate_not_bypassed(self):
         # Loose name-drop: evaluated by gate, and with intent=addresses_bot engages as direct reply + eyes
         module, hook = self._load(

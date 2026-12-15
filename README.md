@@ -120,6 +120,7 @@ When `mode == "prompt"`, `options_model` (for example, `deepseek/deepseek-v4.1-f
 | `slack_token_env` | `SLACK_BOT_TOKEN` | Env var (or `~/.hermes/.env` entry) for reading Slack thread/channel context |
 | `platforms` | `["slack"]` | Platforms the gate applies to |
 | `chat_ids` | `[]` | Chat IDs to gate; empty means every chat on the listed platforms |
+| `thread_scope` | `any` | `any` (normal), `threaded` (only replies inside a thread), or `flat` (only top-level messages not in a thread) |
 | `expertises` | `[]` | List of topic names or areas the assistant should focus on; empty = unrestricted |
 | `chime_question` | `I can help with this thread — what would be most useful?` | Prompt question text |
 | `chime_options` | 4 static strings | Fallback options used when `options_model` fails |
