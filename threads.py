@@ -415,7 +415,7 @@ class ThreadState:
         self._update(key, last_bot_activity=time.time())
 
     def note_prompt_started(self, key: str, *, topic: str = "", fit: Optional[float] = None,
-                            seconds: float = 300, prompt_id: str = "") -> None:
+                            seconds: float = 300, prompt_id: str = "", trigger_text: str = "") -> None:
         """A prompt is about to be posted: mark it answerable for ``seconds``."""
         entry = self.entry(key)
         self._update(
@@ -424,6 +424,7 @@ class ThreadState:
             last_offer=time.time(),
             prompt_until=time.time() + max(1.0, float(seconds)),
             prompt_id=str(prompt_id or ""),
+            prompt_trigger=trigger_text[:500],
             last_topic=topic or entry.get("last_topic") or "",
             last_fit=round(float(fit), 4) if fit is not None else entry.get("last_fit"),
             last_mode="prompt",
@@ -431,10 +432,10 @@ class ThreadState:
 
     def note_prompt_cleared(self, key: str) -> None:
         """The prompt resolved (answered, expired or could not be posted)."""
-        self._update(key, prompt_until=0, prompt_id="")
+        self._update(key, prompt_until=0, prompt_id="", prompt_trigger="")
 
     def note_missed(self, key: str) -> None:
-        self._update(key, missed=self.count(key, "missed") + 1, prompt_until=0, prompt_id="")
+        self._update(key, missed=self.count(key, "missed") + 1, prompt_until=0, prompt_id="", prompt_trigger="")
 
     def note_engaged(self, key: str, *, choice: str = "", direct_reply: bool = False) -> None:
         entry = self.entry(key)
@@ -460,4 +461,5 @@ class ThreadState:
         else:
             updates["prompt_until"] = 0
             updates["prompt_id"] = ""
+            updates["prompt_trigger"] = ""
         self._update(key, **updates)

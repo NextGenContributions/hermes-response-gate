@@ -96,10 +96,12 @@ Built-in descriptions are included for `Finance` and the finance topic codes `ma
    - `topic` (`choice`): log label (`technical`, `product`, `people_ops`, `planning`, `small_talk`, `other_topic`, plus configured finance labels).
 
    Engagement rule:
-   - `addressed = (intent == "directive_to_bot") or (engaging >= engaging_threshold and intent in ADDRESSED_INTENTS)`
+   - Imperative tasks and action lists such as *"once the build is done, proceed to deploy it"* count as `directive_to_bot` even if the model calls them peer chat.
+   - `addressed = intent in ADDRESSED_INTENTS` (`addresses_bot`, `follow_up_to_bot`, `directive_to_bot`)
    - `question_ask = (intent in {"domain_question", "finance_question"}) and (chime_in >= threshold)`
-   - `engage = addressed or question_ask or (chime_in >= threshold and expertise_fit >= fit_threshold)`
+   - Directives always engage. Other addressed messages engage when the assistant has participated in the thread, `can_reply` is true, or `engaging >= engaging_threshold`. Otherwise `question_ask` or both `chime_in >= threshold` and `expertise_fit >= fit_threshold` are required.
    - `mode = "reply"` when `addressed` or (`direct_reply >= reply_threshold` and `can_reply`); `"prompt"` otherwise.
+   - A direct-answer request such as *"just answer my questions"* tells the agent to answer the newest unanswered question in the thread, not acknowledge the request. An options card does not count as an answer.
 
 3. **Borderline tie-break**: If the gate verdict is `silent` and the scores are borderline (`chime_in >= 0.35` and `max(expertise_fit, engaging) >= 0.35`, or `chime_in >= 0.5` with a `domain_question`), a single `step_in` `noul` call can rescue `engaging` (it never vetoes an existing engage).
 4. **Reaction**: On `prompt` or `reply`, asynchronously adds `reaction_emoji` (default `eyes`) to the triggering message. Requires the `reactions:write` Slack scope; on failure, disables reactions for 1 hour with one warning.

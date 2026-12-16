@@ -340,6 +340,37 @@ class GateTest(unittest.TestCase):
         self.assertFalse(decision.reply_clipped)
         self.assertTrue(decision.chime)
 
+    def test_imperative_tasks_override_peer_chat_but_reports_do_not(self):
+        engine = gate.Gate(api_key="sk-test", poster=lambda *_: _answer(
+            0.2, 0.1, "technical", engaging=0.2, intent="peer_chat",
+        ))
+        for text in (
+            "once the build is done, push to main",
+            "Please deploy it on your box", "implement pagination", "revisit the project",
+            "delete the old file", "update the .env", "forward port 8080",
+            "expose it to our Tailnet", "backup the database", "migrate the service",
+            "Tasks:\n- fix the flaky test\n- run the suite", "1. review the changes",
+        ):
+            with self.subTest(text=text):
+                decision = engine.evaluate(text, thread_id="T1")
+                self.assertEqual((decision.intent, decision.mode), ("directive_to_bot", "reply"))
+        for text in (
+            "got it, thanks", "I'll proceed to deploy it tomorrow", "Did you push to main?",
+            "once the build is done, Bob will deploy it", "backup finished yesterday",
+            "update on the project: all good", "<@UOTHER> please deploy it", "deploy failed again",
+            "<@UOTHER>\n- push to main", "test results are in", "deploy pipeline is green",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(engine.evaluate(text, thread_id="T1", can_reply=True).mode, "silent")
+
+    def test_addressed_intent_with_thread_history_does_not_need_reply_window(self):
+        engine = gate.Gate(api_key="sk-test", poster=lambda *_: _answer(
+            0.2, 0.1, "technical", engaging=0.2, intent="follow_up_to_bot",
+        ))
+        decision = engine.evaluate("did it work?", thread_id="T1", prior_engaged=1, can_reply=False)
+        self.assertEqual(decision.mode, "reply")
+        self.assertFalse(decision.reply_clipped)
+
     def test_reply_to_is_own_message_lifts_engagement(self):
         engine = gate.Gate(
             api_key="sk-test",
@@ -761,6 +792,7 @@ class PluginDispatchTest(unittest.TestCase):
                 score = reply_score(kwargs) if callable(reply_score) else reply_score
                 eng = engaging_score(kwargs) if callable(engaging_score) else engaging_score
                 intent_val = intent_choice(text) if callable(intent_choice) else intent_choice
+                intent_val = gate.effective_intent(text, intent_val)
                 if kwargs.get("reply_to_is_own_message"):
                     eng = max(eng, 0.8)
                 fit_val = fit_score
@@ -1289,6 +1321,74 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertIn("direct Finance reply", res["reason"])
         self.assertEqual(len(self.wakes), 1)
         self.assertEqual(len(gw.reactions), 1)
+
+    def test_task_and_followup_regressions_wake_without_options(self):
+        command = ("Once the implementation is completed and pushed, proceed to deploy it "
+                   "on your box and expose it to our Tailnet under the name demo")
+        question = "did the multiarch build run the trivy scan? or does it work only with public repo?"
+
+        class RegressionGate(gate.Gate):
+            def __init__(self, **kwargs):
+                kwargs["api_key"] = "sk-test"
+
+                def poster(_url, body, _key, _timeout):
+                    if "style" in body["questions"]:
+                        return {"answers": {"style": {"type": "choice", "choice": "full"}}}
+                    if body["state"]["latest_message"] == command:
+                        return _answer(0.54, 0.49, "technical", direct_reply=0.08, engaging=0.475, intent="peer_chat")
+                    return _answer(0.71, 0.77, "technical", direct_reply=0.26, engaging=0.42, intent="follow_up_to_bot")
+
+                super().__init__(**kwargs, poster=poster)
+
+        _module, hook = self._load(gate_cls=RegressionGate)
+        gw = _FakeGateway()
+        for text, tid in ((command, "T1"), (question, "T2")):
+            event = _FakeEvent(text, thread_id=tid, message_id=f"m-{tid}")
+            asyncio.run(self._dispatch(hook, event, gateway=gw))
+        self.assertEqual((self.prompts, self.drafts), ([], []))
+        self.assertEqual([r[1] for r in gw.reactions], ["m-T1", "m-T2"])
+        self.assertEqual(len(self.wakes), 2)
+        self.assertIn(command, self.wakes[0])
+        self.assertIn(question, self.wakes[1])
+        rows = [json.loads(line) for line in (self.tmp / "decisions.jsonl").read_text().splitlines()]
+        self.assertEqual([row["mode"] for row in rows], ["reply", "reply"])
+        self.assertEqual(rows[0]["intent"], "directive_to_bot")
+        self.assertFalse(rows[1]["can_reply"])
+
+    def test_root_wake_unlocks_low_scoring_addressed_reply_in_child_thread(self):
+        module, hook = self._load(
+            fit=0.2, chime=0.1, engaging=0.1, direct_reply=0.1,
+            intent=lambda text: "directive_to_bot" if text == "get started" else "addresses_bot",
+        )
+        asyncio.run(self._dispatch(hook, _FakeEvent("get started", thread_id="", message_id="root")))
+        asyncio.run(self._dispatch(hook, _FakeEvent("did it pass?", thread_id="root", message_id="child")))
+        self.assertTrue(module.evaluations[1]["can_reply"])
+        self.assertEqual(len(self.wakes), 2)
+        self.assertEqual(self.prompts, [])
+
+    def test_just_answer_targets_unanswered_question_with_or_without_open_card(self):
+        question = "did the multiarch build run the trivy scan?"
+        key = threads.thread_key("slack", "C0EXAMPLE0", "T1")
+        state = threads.ThreadState(self.tmp / "state.json")
+        state.note_prompt_started(key, trigger_text="what was the previous build?")
+        state.note_pending_message(key, question)
+        state.note_pending_message(key, "screenshot attached")
+        module, hook = self._load(fit=0.1, chime=0.1, intent="peer_chat", style="clarify")
+        module.fetch_context = mock.AsyncMock(return_value=("", 0, "none"))
+        asyncio.run(self._dispatch(hook, _FakeEvent("just answer my questions")))
+        self.assertEqual(module.ThreadState(self.tmp / "state.json").prompt_pending_remaining(key), 0)
+        self.assertEqual(len(self.wakes), 1)
+        self.assertIn(question, self.wakes[0])
+
+        module.fetch_context.return_value = (f"- Alex (human): {question}\n- Bot (bot): Choose an option", 2, "adapter")
+        asyncio.run(self._dispatch(hook, _FakeEvent("just answer my questions", thread_id="T2")))
+        self.assertEqual(len(self.wakes), 2)
+        for wake in self.wakes:
+            self.assertIn(question, wake)
+            self.assertIn("newest unanswered substantive user question", wake)
+            self.assertNotIn("Answer the newest message", wake)
+            self.assertNotIn("Ask one short clarifying question first", wake)
+        self.assertEqual(self.prompts, [])
 
     def test_reaction_fires_once_for_prompt_and_reply_and_failure_is_nonfatal(self):
         # Prompt -> 1 reaction; Reply -> 1 reaction; Silent -> 0 reactions; Raising reaction -> no crash

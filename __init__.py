@@ -49,6 +49,7 @@ from .gate import (
     MODE_PROMPT,
     MODE_REPLY,
     MODE_SILENT,
+    STYLE_CLARIFY,
     STYLE_FULL,
     STYLE_INSTRUCTIONS_TEXT,
     Gate,
@@ -78,7 +79,8 @@ _TEXT_NO_PENDING = "no_pending"
 _PLUGIN_DIR = Path(__file__).resolve().parent
 _PENDING: set[asyncio.Task] = set()
 _DIRECTIVE_PATTERNS = re.compile(
-    r"\b(just answer|answer me|no options|skip the options|stop asking|just tell me|answer directly)\b",
+    r"\b(just answer|answer me|answer (?:my|the) questions?|no options|skip the options|"
+    r"stop asking|just tell me|answer directly)\b",
     re.IGNORECASE,
 )
 _REACTION_COOLDOWN_SECONDS = 3600.0
@@ -141,6 +143,12 @@ def _strings(value: Any) -> list[str]:
 
 def _platform_name(platform: Any) -> str:
     return str(getattr(platform, "value", platform) or "")
+
+
+def _note_root_activity(state: ThreadState, source: Any, message_id: str) -> None:
+    """A top-level wake is keyed on the channel, but Slack replies key on the root timestamp."""
+    if message_id and getattr(source, "thread_id", "") in (None, "", message_id):
+        state.note_bot_activity(thread_key(_platform_name(source.platform), source.chat_id, message_id))
 
 
 class _EventView:
@@ -409,10 +417,18 @@ def build_reply_directive(
     style_note = STYLE_INSTRUCTIONS_TEXT.get(style, STYLE_INSTRUCTIONS_TEXT[STYLE_FULL])
     label = settings.expertise_label
     topic_phrase = f"an active {label} conversation" if settings.expertises else "an active conversation"
+    task = "Answer the newest message directly in this thread, grounded in the conversation below."
+    if _DIRECTIVE_PATTERNS.search(trigger_text):
+        task = (
+            "If the newest message only asks you to answer directly, re-read this Slack thread and "
+            "answer the newest unanswered substantive user question before that instruction. "
+            "An options card is not an answer. Do not just acknowledge the instruction or ask the user "
+            "to repeat the question. If the newest message includes a substantive request, answer it directly."
+        )
     return (
         f"[hermes-response-gate gate · {label} direct reply]\n"
         f"You are {bot_name}, continuing {topic_phrase} in this Slack thread.\n"
-        f"Answer the newest message directly in this thread, grounded in the conversation below.\n\n"
+        f"{task}\n\n"
         f"Rules:\n"
         f"- Reply directly. Do not post an options list, do not ask \"what would you like\", and do not offer choices.\n"
         f"- Style: {style_note}\n"
@@ -466,10 +482,13 @@ async def send_direct_reply(
     decision: Any,
     transcript: str,
     trigger_text: str,
+    message_id: str = "",
     gate: Any = None,
 ) -> bool:
     """Wake the agent to reply directly in-thread without posting an options prompt."""
     style, style_cost = await _eval_style(gate, trigger_text, transcript=transcript)
+    if style == STYLE_CLARIFY and _DIRECTIVE_PATTERNS.search(trigger_text):
+        style = STYLE_FULL
     _apply_style_and_log(gate, decision, style, style_cost)
     text = build_reply_directive(
         settings,
@@ -489,6 +508,7 @@ async def send_direct_reply(
         logger.warning("hermes-response-gate: direct reply wake failed in thread=%s: %s", key, exc)
         return False
     state.note_engaged(key, choice="direct_reply", direct_reply=True)
+    _note_root_activity(state, source, message_id)
     return True
 
 
@@ -504,6 +524,7 @@ async def offer_choice(
     transcript: str,
     trigger_text: str,
     options: list[str],
+    message_id: str = "",
     replay: Any = None,
     session_key: str = "",
     gate: Any = None,
@@ -569,6 +590,7 @@ async def offer_choice(
         return None
 
     state.note_engaged(key, choice=chosen)
+    _note_root_activity(state, source, message_id)
     style, style_cost = await _eval_style(gate, trigger_text, transcript=transcript, chosen=chosen)
     _apply_style_and_log(gate, decision, style, style_cost)
     logger.info("hermes-response-gate: choice %r picked in thread=%s style=%s -> waking the agent", chosen, key, style)
@@ -645,20 +667,28 @@ def register(ctx):  # noqa: ANN001 - PluginContext
     async def _decide_and_offer(
         *, gateway: Any, adapter: Any, event: Any, source: Any, text: str,
         platform: str, chat_id: str, key: str, allow_replay: bool = True,
+        pending_question: str = "",
     ) -> Optional[dict]:
         """Decide one message and, when it is worth it, post a prompt. Returns a dispatch dict."""
+        message_id = str(getattr(event, "message_id", "") or "")
+        answer_directly = _DIRECTIVE_PATTERNS.search(text) is not None
         transcript, transcript_messages, origin = await fetch_context(
             adapter, event,
             token=slack_token or "",
             thread_limit=settings.recent_thread_messages,
-            channel_limit=settings.recent_channel_messages,
+            channel_limit=0 if answer_directly and getattr(source, "thread_id", "") else settings.recent_channel_messages,
             max_chars=settings.max_transcript_chars,
         )
+        if pending_question and pending_question not in transcript:
+            transcript = f"{transcript}\n- Pending user question: {pending_question}".strip()
+            transcript_messages += 1
         prior_offers = state.offers(key)
         prior_engaged = state.engaged(key)
         seconds_since_offer = state.seconds_since_offer(key)
         seconds_since_engaged = state.seconds_since_engaged(key)
         seconds_since_bot_activity = state.seconds_since_bot_activity(key)
+        if seconds_since_bot_activity is None:
+            seconds_since_bot_activity = state.seconds_since_reply(key)
         can_reply = state.has_recent_engagement(key, window=settings.reply_window_seconds) or (
             settings.reply_window_seconds > 0
             and seconds_since_bot_activity is not None
@@ -700,7 +730,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
         mode = decision.mode or (MODE_PROMPT if decision.chime else MODE_SILENT)
         if mode == MODE_SILENT and decision.chime:
             mode = MODE_PROMPT
-        if _DIRECTIVE_PATTERNS.search(text) and mode != MODE_REPLY:
+        if answer_directly and mode != MODE_REPLY:
             mode = MODE_REPLY
             decision.mode = MODE_REPLY
             decision.chime = True
@@ -761,7 +791,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             )
             _spawn(send_direct_reply(
                 adapter=adapter, source=source, settings=settings, state=state, key=key,
-                decision=decision, transcript=transcript, trigger_text=text, gate=gate,
+                decision=decision, transcript=transcript, trigger_text=text, message_id=message_id, gate=gate,
             ))
             return {
                 "action": "skip",
@@ -782,7 +812,8 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             timeout=settings.options_timeout,
             fallback=settings.chime_options,
         )
-        state.note_prompt_started(key, topic=decision.topic, fit=decision.fit, seconds=settings.prompt_timeout)
+        state.note_prompt_started(key, topic=decision.topic, fit=decision.fit, seconds=settings.prompt_timeout,
+                                  trigger_text=text)
         clipped_note = " clipped=no_recent_engagement" if decision.reply_clipped else ""
         logger.info(
             "hermes-response-gate: mode=prompt thread=%s fit=%.2f chime=%.2f reply=%.2f%s topic=%s %s latency=%sms cost=%s "
@@ -806,8 +837,8 @@ def register(ctx):  # noqa: ANN001 - PluginContext
 
         _spawn(offer_choice(
             gateway=gateway, adapter=adapter, source=source, settings=settings, state=state, key=key,
-            decision=decision, transcript=transcript, trigger_text=text, options=options, replay=_replay,
-            gate=gate,
+            decision=decision, transcript=transcript, trigger_text=text, message_id=message_id,
+            options=options, replay=_replay, gate=gate,
         ))
         return {
             "action": "skip",
@@ -817,6 +848,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
     async def _cancel_open_prompt(gateway: Any, source: Any, key: str, *, notice: str = "Dismissed") -> int:
         clarify_id = state.prompt_id(key)
         was_pending = state.prompt_pending_remaining(key) > 0
+        dropped = state.take_pending_messages(key)
         if clarify_id:
             try:
                 from approval import clarify_gateway as clarify_mod
@@ -831,7 +863,6 @@ def register(ctx):  # noqa: ANN001 - PluginContext
                     await retire(adapter, clarify_id, notice)
                 except Exception:  # noqa: BLE001 - best-effort card retirement
                     pass
-        dropped = state.take_pending_messages(key)
         if was_pending or clarify_id:
             state.note_prompt_cleared(key)
         return len(dropped)
@@ -863,6 +894,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
         if _is_for_me(event, settings):
             dropped_count = await _cancel_open_prompt(gateway, source, key, notice="Cancelled")
             state.note_bot_activity(key)
+            _note_root_activity(state, source, message_id)
             logger.info(
                 "hermes-response-gate: mode=mention thread=%s -> normal dispatch (held dropped=%d)",
                 key, dropped_count,
@@ -881,7 +913,17 @@ def register(ctx):  # noqa: ANN001 - PluginContext
                 )
                 return {"action": "skip", "reason": "hermes-response-gate: prompt dismissed by skip word"}
             if _DIRECTIVE_PATTERNS.search(text):
+                trigger = state.entry(key).get("prompt_trigger")
+                pending_question = next(
+                    (msg for msg in reversed(state.pending_messages(key)) if "?" in msg),
+                    trigger if isinstance(trigger, str) else "",
+                )
                 dropped_count = await _cancel_open_prompt(gateway, source, key, notice="Cancelled")
+                if pending_question:
+                    return await _decide_and_offer(
+                        gateway=gateway, adapter=_adapter_for(gateway, source), event=event, source=source,
+                        text=text, platform=platform, chat_id=chat_id, key=key, pending_question=pending_question,
+                    )
                 state.note_bot_activity(key)
                 logger.info(
                     "hermes-response-gate: directive %r cancelled open prompt in thread=%s -> normal dispatch (held dropped=%d)",
