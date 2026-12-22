@@ -201,6 +201,36 @@ class CombineTest(unittest.TestCase):
             ("reply", False),
         )
 
+    def test_combine_mode_question_intent_replies_when_already_engaged(self):
+        # Regression (2026-12-22): mid-thread follow-up questions scored intent=
+        # domain_question with a low direct_reply score and got a choice card
+        # instead of an answer, even though the assistant had just replied in
+        # the same thread. Exact logged scores from the three reported cases:
+        cases = [
+            # fit, chime, direct_reply, engaging
+            (0.9254434406162823, 0.7867735783100608, 0.2550858873947249, 0.5745686838727924),
+            (0.8191511142984766, 0.7777818736425801, 0.2868234963119867, 0.41106931086635096),
+            (0.7485408387718802, 0.623724306596071, 0.3663696411238551, 0.3542048458848441),
+        ]
+        for fit, chime, direct, engaging in cases:
+            with self.subTest(fit=fit, chime=chime, direct=direct):
+                self.assertEqual(
+                    gate.combine_mode(fit, chime, direct, engaging=engaging,
+                                      intent="domain_question", can_reply=True),
+                    ("reply", False),
+                )
+                # Same scores with no prior engagement: still an offer, not an answer.
+                self.assertEqual(
+                    gate.combine_mode(fit, chime, direct, engaging=engaging,
+                                      intent="domain_question", can_reply=False),
+                    ("prompt", False),
+                )
+        # finance_question keeps the same engaged-thread behaviour.
+        self.assertEqual(
+            gate.combine_mode(0.9, 0.8, 0.25, engaging=0.3, intent="finance_question", can_reply=True),
+            ("reply", False),
+        )
+
 
 class BuildRequestTest(unittest.TestCase):
     def test_body_carries_expertise_conversation_and_four_questions(self):
@@ -918,6 +948,63 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertEqual(len(self.prompts), 2)  # a timed-out prompt does not mute the next offer
         self.assertEqual(len(self.wakes), 1)  # only the answered one started work
 
+    def test_followup_question_after_failed_wake_still_replies_directly(self):
+        """Regression (2026-12-22): engagement was recorded only AFTER a successful
+        wake, so a follow-up sent while the session was busy (wake refused) saw
+        can_reply=False in its thread key and got a choice card mid-conversation.
+        A top-level direct reply must record engagement on BOTH the channel key
+        and the thread key before waking, wake failure or not."""
+        def _intent(text):
+            return "directive_to_bot" if text.startswith("revisit") else "domain_question"
+
+        module, hook = self._load(
+            intent=_intent, direct_reply=0.25, engaging=0.4,
+            overrides={"reply_min_gap_seconds": 0},
+        )
+        module._WAKE_RETRY_DELAYS_SECONDS = (0.0, 0.0)
+        wake_attempts = []
+
+        async def failing_wake(adapter, *, text, source=None, **kwargs):
+            wake_attempts.append(text)
+            raise RuntimeError("internal wake not accepted: session busy")
+
+        sys.modules["gateway.wake"].deliver_wake = failing_wake
+
+        # 1. Top-level task post: directive -> direct reply, but the wake is refused.
+        first = asyncio.run(self._dispatch(
+            hook, _FakeEvent("revisit the docker images\nadd the CLIs", thread_id="root1", message_id="root1")
+        ))
+        self.assertIn("direct", first["reason"])
+        self.assertEqual(len(wake_attempts), 3)  # initial attempt + 2 retries, then gave up
+        self.assertEqual(self.prompts, [])
+
+        state = module.ThreadState(self.tmp / "state.json")
+        thread_key_root = threads.thread_key("slack", "C0EXAMPLE0", "root1")
+        self.assertGreaterEqual(state.engaged(thread_key_root), 1)
+        self.assertIsNotNone(state.seconds_since_bot_activity(thread_key_root))
+
+        # 2. Follow-up question in that thread (domain_question, low direct score):
+        #    must reply directly — engagement is already on the thread key.
+        second = asyncio.run(self._dispatch(
+            hook, _FakeEvent("for arbitrary downloaded binaries, should egress be blocked?",
+                             thread_id="root1", message_id="m2")
+        ))
+        self.assertTrue(module.evaluations[1]["can_reply"])
+        self.assertIn("direct", second["reason"])
+        self.assertEqual(self.prompts, [])  # no choice card mid-conversation
+
+        # 3. Once wakes are admitted again, the next follow-up wakes the agent.
+        async def ok_wake(adapter, *, text, source=None, **kwargs):
+            self.wakes.append(text)
+
+        sys.modules["gateway.wake"].deliver_wake = ok_wake
+        third = asyncio.run(self._dispatch(
+            hook, _FakeEvent("and what about the bundled CLIs?", thread_id="root1", message_id="m3")
+        ))
+        self.assertIn("direct", third["reason"])
+        self.assertEqual(len(self.wakes), 1)
+        self.assertEqual(self.prompts, [])
+
     def test_every_message_is_evaluated(self):
         module, hook = self._load()
         for index in range(3):
@@ -929,14 +1016,21 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertEqual(module.ThreadState(self.tmp / "state.json").engaged(key), 0)
 
     def test_every_chime_gets_its_own_prompt(self):
-        """Regression: an answered offer used to suppress the next offer for 5 minutes."""
-        module, hook = self._load()
-        for index in range(3):
+        """Regression: an answered offer used to suppress the next offer for 5 minutes.
+
+        The first chime still gets a choice card; once the user has engaged, the
+        next questions in the thread are answered directly (no card, no cooldown).
+        """
+        module, hook = self._load(overrides={"reply_min_gap_seconds": 0})
+        first = asyncio.run(self._dispatch(hook, _FakeEvent("finance question 0", message_id="m0")))
+        self.assertIn("offering", first["reason"])
+        for index in (1, 2):
             result = asyncio.run(self._dispatch(hook, _FakeEvent(f"finance question {index}", message_id=f"m{index}")))
-            self.assertIn("offering", result["reason"])
-        self.assertEqual(len(self.prompts), 3)
-        self.assertEqual(len(module.evaluations), 3)
-        self.assertEqual(len(self.drafts), 3)  # options drafted per prompt
+            self.assertIn("direct", result["reason"])
+        self.assertEqual(len(self.prompts), 1)  # only the entry chime offers choices
+        self.assertEqual(len(module.evaluations), 3)  # every message still evaluated, nothing muted
+        self.assertEqual(len(self.drafts), 1)  # options drafted only for the prompt
+        self.assertEqual(len(self.wakes), 3)
         self.assertEqual(self.drafts[0]["model"], "deepseek/deepseek-v4.1-flash-1017")
 
     def test_message_during_a_pending_prompt_is_held_not_dispatched(self):
@@ -1422,7 +1516,11 @@ class PluginDispatchTest(unittest.TestCase):
             ("full", "usual complete answer"),
         ):
             self.wakes.clear()
-            _m, hook = self._load(style=style_name)
+            _m, hook = self._load(
+                style=style_name,
+                overrides={"reply_min_gap_seconds": 0,
+                           "state_path": str(self.tmp / f"state-{style_name}.json")},
+            )
             asyncio.run(self._dispatch(hook, _FakeEvent("margin fell 6 points")))
             self.assertIn(expected_fragment, self.wakes[-1])
 
@@ -1439,7 +1537,11 @@ class PluginDispatchTest(unittest.TestCase):
                 super().__init__(**kwargs, poster=poster)
 
         self.wakes.clear()
-        _m, hook = self._load(gate_cls=StyleFailGate)
+        _m, hook = self._load(
+            gate_cls=StyleFailGate,
+            overrides={"reply_min_gap_seconds": 0,
+                       "state_path": str(self.tmp / "state-stylefail.json")},
+        )
         asyncio.run(self._dispatch(hook, _FakeEvent("margin fell 6 points")))
         self.assertIn("usual complete answer", self.wakes[-1])
 
@@ -1963,7 +2065,7 @@ class ExpertisesGeneralizationTest(unittest.TestCase):
     def test_plugin_yaml_cli_and_harness_use_expertises(self):
         plugin_dir = Path(__file__).resolve().parent.parent
         manifest_text = (plugin_dir / "plugin.yaml").read_text()
-        self.assertRegex(manifest_text, r'(?m)^version:\s*"?7\.1\.0"?\s*$')
+        self.assertRegex(manifest_text, r'(?m)^version:\s*"?7\.2\.0"?\s*$')
         self.assertRegex(manifest_text, r"(?m)^  expertises:\s*$")
         self.assertNotRegex(manifest_text, r"(?m)^  expertise:\s*$")
         self.assertRegex(manifest_text, r"(?ms)^  expertises:\n\s+type:\s*list\n\s+default:\s*\[\]")
@@ -1977,6 +2079,38 @@ class ExpertisesGeneralizationTest(unittest.TestCase):
             harness_src = harness_path.read_text()
             self.assertIn('"expertises":', harness_src)
             self.assertNotIn('"expertise":', harness_src)
+
+    def test_portable_agent_plugins_v1_package_shape(self):
+        """The repo root is also an Agent Plugins v1.0.0 portable package:
+        closed plugin.json field set, canonical $schema ids, bundled skill whose
+        frontmatter name matches its directory, and a valid (empty) mcp.json."""
+        plugin_dir = Path(__file__).resolve().parent.parent
+        manifest = json.loads((plugin_dir / "plugin.json").read_text())
+        self.assertEqual(
+            manifest["$schema"], "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+        )
+        self.assertEqual(manifest["name"], "hermes-response-gate")
+        self.assertEqual(manifest["version"], "7.2.0")
+        self.assertLessEqual(
+            set(manifest),
+            {"$schema", "name", "version", "description", "author", "homepage",
+             "repository", "license", "keywords", "extensions"},
+        )
+        self.assertTrue(all(isinstance(manifest.get(k), str) for k in
+                            ("version", "description", "repository")))
+        self.assertEqual(set(manifest["author"]), {"name"})
+
+        mcp = json.loads((plugin_dir / "mcp.json").read_text())
+        self.assertEqual(mcp["$schema"], "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json")
+        self.assertEqual(mcp["mcpServers"], {})
+
+        skill = (plugin_dir / "skills" / "hermes-response-gate" / "SKILL.md").read_text()
+        self.assertIn("name: hermes-response-gate", skill)
+        description = next(
+            line.split("description:", 1)[1].strip()
+            for line in skill.splitlines() if line.startswith("description:")
+        )
+        self.assertTrue(1 <= len(description) <= 1024)
 
 
 class DotenvTest(unittest.TestCase):

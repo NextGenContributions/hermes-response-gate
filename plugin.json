@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "hermes-response-gate",
+  "version": "7.2.0",
+  "description": "Thread-aware reply-mode gate for Hermes: a Decisions-model gate that silently drops peer chatter, offers a choice card when entering a conversation, or answers directly once engaged.",
+  "author": {
+    "name": "NextGenContributions"
+  },
+  "repository": "https://github.com/NextGenContributions/hermes-response-gate",
+  "keywords": [
+    "hermes",
+    "gateway",
+    "slack",
+    "reply-gate",
+    "decisions",
+    "attention-routing"
+  ]
+}

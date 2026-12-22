@@ -1,5 +1,5 @@
 name: hermes-response-gate
-version: "7.1.0"
+version: "7.2.0"
 description: >-
   Thread-aware reply-mode gate with mention bypass, engagement detection, decision chain
   (gate -> borderline tie-break -> response style), and reactions.

@@ -506,6 +506,12 @@ def combine_mode(
     Directives always engage. Addressed intent is enough in an active conversation;
     even without recent state, an otherwise offer-worthy addressed message gets
     an answer, never a card. ``can_reply`` gates ordinary unsolicited replies.
+
+    A question intent (``domain_question`` / ``finance_question``) in a thread the
+    assistant is already engaged in is a continuation, not a chime-in: reply
+    directly even when the model scores ``direct_reply`` low. The prompt card is
+    for *entering* a conversation the assistant has not joined — with
+    ``can_reply`` false the same scores still prompt.
     """
     if fit is None or chime is None:
         return MODE_SILENT, False
@@ -518,7 +524,7 @@ def combine_mode(
     if not engage:
         return MODE_SILENT, False
     want_reply = direct_reply is not None and direct_reply >= reply_threshold
-    if addressed or (want_reply and can_reply):
+    if addressed or (want_reply and can_reply) or (intent in QUESTION_INTENTS and can_reply):
         return MODE_REPLY, False
     return MODE_PROMPT, bool(want_reply and not can_reply)
 
@@ -884,7 +890,11 @@ class Gate:
                                     and answers.direct_reply >= self.reply_threshold
                                 )
                                 addressed_after_tb = answers.intent in ADDRESSED_INTENTS
-                                if addressed_after_tb or (want_reply and can_reply):
+                                if (
+                                    addressed_after_tb
+                                    or (want_reply and can_reply)
+                                    or (answers.intent in QUESTION_INTENTS and can_reply)
+                                ):
                                     mode, reply_clipped = MODE_REPLY, False
                                 else:
                                     mode, reply_clipped = MODE_PROMPT, bool(want_reply and not can_reply)

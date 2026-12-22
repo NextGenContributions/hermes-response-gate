@@ -151,6 +151,52 @@ def _note_root_activity(state: ThreadState, source: Any, message_id: str) -> Non
         state.note_bot_activity(thread_key(_platform_name(source.platform), source.chat_id, message_id))
 
 
+def _is_top_level(source: Any, message_id: str) -> bool:
+    return bool(message_id) and getattr(source, "thread_id", "") in (None, "", message_id)
+
+
+def _note_root_engagement(
+    state: ThreadState, source: Any, message_id: str, *, choice: str = "", direct_reply: bool = False
+) -> None:
+    """Mirror a top-level engagement onto the thread key Slack follow-ups will use.
+
+    The root post is keyed on the channel (``…:-``) while its thread replies key on
+    the root ts, so without this mirror the next message in the thread sees no
+    engagement, no bot activity, and ``can_reply=False`` — and gets a choice card
+    mid-conversation. Bot-activity alone is not enough: ``has_recent_engagement``
+    and the model's ``assistant_recently_engaged`` both read the engaged stamps.
+    """
+    if _is_top_level(source, message_id):
+        state.note_engaged(
+            thread_key(_platform_name(source.platform), source.chat_id, message_id),
+            choice=choice, direct_reply=direct_reply,
+        )
+
+
+_WAKE_RETRY_DELAYS_SECONDS = (5.0, 30.0)
+
+
+async def _deliver_wake_with_retries(adapter: Any, source: Any, text: str) -> None:
+    """Deliver a wake, retrying refused admissions (e.g. session busy) with backoff.
+
+    ``deliver_wake`` raises ``WakeNotAccepted`` when the session cannot admit the
+    turn yet; a follow-up sent while a long task runs must not be dropped just
+    because the first admission raced the busy session. Runs in a spawned task,
+    so the backoff never stalls ingress.
+    """
+    from gateway.wake import deliver_wake
+
+    delays = list(_WAKE_RETRY_DELAYS_SECONDS)
+    while True:
+        try:
+            await deliver_wake(adapter, text=text, source=source, notification_category="result")
+            return
+        except Exception:
+            if not delays:
+                raise
+            await asyncio.sleep(delays.pop(0))
+
+
 class _EventView:
     """The bits of a ``MessageEvent`` the context fetcher needs, for a replayed message."""
 
@@ -500,15 +546,21 @@ async def send_direct_reply(
         bot_name=settings.bot_display_name,
         style=style,
     )
+    # Record engagement BEFORE the wake: deliver_wake can block for minutes behind
+    # a busy session (or refuse admission outright), and follow-ups arriving in
+    # that window must already see this thread as engaged. Recording only after
+    # a successful wake was the Dec-22 bug: every mid-task follow-up read
+    # can_reply=False and got a choice card instead of an answer.
+    # The root-thread mirror deliberately does not stamp last_reply: the burst-gap
+    # guard reads seconds_since_reply on the thread key, and a child reply sent
+    # seconds after the root post must not be suppressed as a double-text burst.
+    state.note_engaged(key, choice="direct_reply", direct_reply=True)
+    _note_root_engagement(state, source, message_id, choice="direct_reply", direct_reply=False)
     try:
-        from gateway.wake import deliver_wake
-
-        await deliver_wake(adapter, text=text, source=source, notification_category="result")
+        await _deliver_wake_with_retries(adapter, source, text)
     except Exception as exc:  # noqa: BLE001 - log, never raise into the task
         logger.warning("hermes-response-gate: direct reply wake failed in thread=%s: %s", key, exc)
         return False
-    state.note_engaged(key, choice="direct_reply", direct_reply=True)
-    _note_root_activity(state, source, message_id)
     return True
 
 
@@ -590,7 +642,7 @@ async def offer_choice(
         return None
 
     state.note_engaged(key, choice=chosen)
-    _note_root_activity(state, source, message_id)
+    _note_root_engagement(state, source, message_id, choice=chosen)
     style, style_cost = await _eval_style(gate, trigger_text, transcript=transcript, chosen=chosen)
     _apply_style_and_log(gate, decision, style, style_cost)
     logger.info("hermes-response-gate: choice %r picked in thread=%s style=%s -> waking the agent", chosen, key, style)
@@ -604,9 +656,7 @@ async def offer_choice(
         style=style,
     )
     try:
-        from gateway.wake import deliver_wake
-
-        await deliver_wake(adapter, text=text, source=source, notification_category="result")
+        await _deliver_wake_with_retries(adapter, source, text)
     except Exception as exc:  # noqa: BLE001 - log, never raise into the task
         logger.warning("hermes-response-gate: could not wake the agent after a choice: %s", exc)
         return None

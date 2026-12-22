@@ -51,6 +51,10 @@ hermes config set --force plugins.entries.hermes-response-gate.settings.chat_ids
 hermes plugins disable hermes-response-gate && hermes plugins enable hermes-response-gate
 ```
 
+### Portable Agent Plugins v1 package
+
+The repository root is also a conformant [Agent Plugins v1.0.0](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.0.0.md) package: `plugin.json` (closed manifest field set, `$schema` = `https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`), a bundled skill under `skills/hermes-response-gate/`, and an `mcp.json` with an empty server set. v1 defines only skills and MCP servers — gateway hooks are not portable — so other v1 clients get the skill/documentation, while Hermes itself keeps loading the native `plugin.yaml` plugin from the same directory (Hermes prefers `plugin.yaml` when both manifests exist, and the portable package otherwise installs and enables through the normal `hermes plugins install` / `enable` flow). Verify with `hermes plugins validate <path>`.
+
 ### Example configurations
 
 **Generalist assistant (default — unrestricted):**
@@ -100,7 +104,7 @@ Built-in descriptions are included for `Finance` and the finance topic codes `ma
    - `addressed = intent in ADDRESSED_INTENTS` (`addresses_bot`, `follow_up_to_bot`, `directive_to_bot`)
    - `question_ask = (intent in {"domain_question", "finance_question"}) and (chime_in >= threshold)`
    - Directives always engage. Other addressed messages engage when the assistant has participated in the thread, `can_reply` is true, or `engaging >= engaging_threshold`. Otherwise `question_ask` or both `chime_in >= threshold` and `expertise_fit >= fit_threshold` are required.
-   - `mode = "reply"` when `addressed` or (`direct_reply >= reply_threshold` and `can_reply`); `"prompt"` otherwise.
+   - `mode = "reply"` when `addressed`, when (`direct_reply >= reply_threshold` and `can_reply`), or when the intent is a question (`domain_question` / `finance_question`) and `can_reply` is true — inside an engaged thread a question is a continuation, not a chime-in, so it is answered directly even if the model scored `direct_reply` low. With no recent engagement the prompt card remains the entry path. `"prompt"` otherwise.
    - A direct-answer request such as *"just answer my questions"* tells the agent to answer the newest unanswered question in the thread, not acknowledge the request. An options card does not count as an answer.
 
 3. **Borderline tie-break**: If the gate verdict is `silent` and the scores are borderline (`chime_in >= 0.35` and `max(expertise_fit, engaging) >= 0.35`, or `chime_in >= 0.5` with a `domain_question`), a single `step_in` `noul` call can rescue `engaging` (it never vetoes an existing engage).
@@ -184,13 +188,17 @@ hermes plugins disable hermes-response-gate
 - **Never fail into a chime.** Decision-model timeouts or HTTP errors must never trigger offers (`fail_mode: open` passes through; `closed` stays silent).
 - **Avoid reserved plugin setting names.** `model` is a reserved root key in Hermes plugin settings (`decision_model` is used instead).
 - **Use the `hermes_plugins` logger prefix.** Gateway logging filters by component prefix; loggers without `hermes_plugins.` will not appear in `gateway.log`.
+- **Record engagement before the wake, on every key the thread will use.** `deliver_wake` can block behind a busy session or refuse admission (`WakeNotAccepted`); stamping engagement only after a successful wake made every mid-task follow-up read `can_reply=False` and earn a choice card instead of an answer. Stamp before waking — on the channel key a top-level post uses *and* mirrored onto the thread key its replies use — and retry refused wakes with backoff. The mirror deliberately does not stamp `last_reply`, or the burst-gap guard would suppress an immediate child reply.
 - **Use `skip` rather than `[SILENT]`.** Dropping messages via `pre_gateway_dispatch` `{"action": "skip"}` avoids starting an agent turn altogether.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `plugin.yaml` | Plugin manifest, hook declaration, and `config_schema` |
+| `plugin.yaml` | Hermes native plugin manifest, hook declaration, and `config_schema` |
+| `plugin.json` | [Agent Plugins v1.0.0](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.0.0.md) portable manifest (closed field set: `$schema`, `name`, `version`, `description`, `author`, `repository`, `keywords`). Hermes loads `plugin.yaml` when both are present; portable clients read this file. |
+| `mcp.json` | Agent Plugins v1 MCP configuration — present with an empty server set; the gate ships no MCP server |
+| `skills/hermes-response-gate/SKILL.md` | Portable skill bundled with the package (install, decision modes, settings, troubleshooting for other v1 clients) |
 | `__init__.py` | `register(ctx)`, `pre_gateway_dispatch` hook, pending-prompt handling, wake directives |
 | `gate.py` | Decision engine: request builders, Decisions API transport, answer parsing, JSONL logging |
 | `options.py` | Chat-model options drafter with fallback to `chime_options` |
