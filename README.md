@@ -202,6 +202,24 @@ hermes config set --force plugins.entries.hermes-response-gate.settings.mode off
 hermes plugins disable hermes-response-gate
 ```
 
+## Versioning and releases
+
+Semantic Versioning (`vMAJOR.MINOR.PATCH` git tags; the same version string lives in `plugin.yaml` and `plugin.json`):
+
+- **patch** — very small changes (fixes, docs, CI),
+- **minor** — occasional small features,
+- **major** — reserved for really major changes (none planned).
+
+Bumps are automated by `scripts/bump_version.py` (stdlib only, like the plugin):
+
+```bash
+python3 scripts/bump_version.py patch --dry-run   # preview
+python3 scripts/bump_version.py auto --commit     # infer from commit subjects since the last tag, commit + tag locally
+git push origin main v<new-version>
+```
+
+`auto` maps `feat:`/`feat(scope):` commits to minor, `!`/`BREAKING CHANGE` to major, and everything else to patch. The same flow runs unattended from GitHub Actions: **Actions → bump-version → Run workflow** (choose `auto`/`patch`/`minor`/`major`); it runs the tests first, then commits the bump, tags, and pushes. A unit test enforces that both manifests carry the same SemVer, so drift fails CI.
+
 ## Lessons learned / gotchas
 
 - **Prose cancels gateway clarify prompts.** `pre_gateway_dispatch` runs before the gateway's pending-prompt intercept; passing unrelated prose through while a card is open causes the gateway to treat it as "the user moved on" and cancel the card. The plugin owns the pending window: answer-shaped messages resolve the prompt, while unrelated prose is held and replayed after the prompt closes.
@@ -229,6 +247,8 @@ hermes plugins disable hermes-response-gate
 | `prompt.py` | Choice prompt delivery, timeout loop, and card retirement |
 | `threads.py` | Slack Web API context fetcher (`conversations.replies` + `conversations.history`) and per-thread state |
 | `cli.py` | Shell CLI for testing gate decisions locally |
+| `scripts/bump_version.py` | SemVer bumper for `plugin.yaml` + `plugin.json` (explicit or auto-detected from commit subjects; used by the bump-version Actions workflow) |
+| `.github/workflows/` | CI: unit tests on push/PR-merge/manual; SemVer bump + tag via manual dispatch |
 | `tests/test_gate.py` | Unit test suite |
 
 ## References

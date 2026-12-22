@@ -1,0 +1,45 @@
+name: bump-version
+
+# Manual SemVer bump: updates plugin.yaml + plugin.json, commits as
+# chore: bump version to vX.Y.Z, tags, and pushes branch + tag.
+# Policy: patch = small fixes/docs/CI, minor = small features,
+# major = reserved for breaking/major changes. "auto" infers the bump
+# from commit subjects since the last version tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump"
+        required: true
+        default: auto
+        type: choice
+        options: [auto, patch, minor, major]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bump-version
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests
+      - name: Bump version, commit, and tag
+        run: |
+          VERSION=$(python3 scripts/bump_version.py "${{ inputs.bump }}" --commit | tail -1 | cut -d= -f2)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        id: bump
+      - name: Push branch and tag
+        run: |
+          git push origin "HEAD:${{ github.ref_name }}" "v${{ steps.bump.outputs.version }}"

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -2069,7 +2070,7 @@ class ExpertisesGeneralizationTest(unittest.TestCase):
     def test_plugin_yaml_cli_and_harness_use_expertises(self):
         plugin_dir = Path(__file__).resolve().parent.parent
         manifest_text = (plugin_dir / "plugin.yaml").read_text()
-        self.assertRegex(manifest_text, r'(?m)^version:\s*"?7\.2\.0"?\s*$')
+        self.assertRegex(manifest_text, r'(?m)^version:\s*"?\d+\.\d+\.\d+"?\s*$')
         self.assertRegex(manifest_text, r"(?m)^  expertises:\s*$")
         self.assertNotRegex(manifest_text, r"(?m)^  expertise:\s*$")
         self.assertRegex(manifest_text, r"(?ms)^  expertises:\n\s+type:\s*list\n\s+default:\s*\[\]")
@@ -2094,7 +2095,10 @@ class ExpertisesGeneralizationTest(unittest.TestCase):
             manifest["$schema"], "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
         )
         self.assertEqual(manifest["name"], "hermes-response-gate")
-        self.assertEqual(manifest["version"], "7.2.0")
+        yaml_text = (plugin_dir / "plugin.yaml").read_text()
+        yaml_version = re.search(r'(?m)^version:\s*"?(\d+\.\d+\.\d+)"?\s*$', yaml_text)
+        self.assertIsNotNone(yaml_version)
+        self.assertEqual(manifest["version"], yaml_version.group(1))
         self.assertLessEqual(
             set(manifest),
             {"$schema", "name", "version", "description", "author", "homepage",
