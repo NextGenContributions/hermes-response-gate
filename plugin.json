@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "hermes-response-gate",
-  "version": "7.2.0",
+  "version": "7.2.1",
   "description": "Thread-aware reply-mode gate for Hermes: a Decisions-model gate that silently drops peer chatter, offers a choice card when entering a conversation, or answers directly once engaged.",
   "author": {
     "name": "NextGenContributions"
