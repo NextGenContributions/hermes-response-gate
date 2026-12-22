@@ -904,10 +904,11 @@ class PluginDispatchTest(unittest.TestCase):
 
     def tearDown(self):
         sys.modules.pop("hermes_response_gate", None)
-        if self._saved_gateway is None:
-            sys.modules.pop("gateway", None)
-        else:
-            sys.modules["gateway"] = self._saved_gateway
+        if hasattr(self, "_saved_gateway"):
+            if self._saved_gateway is None:
+                sys.modules.pop("gateway", None)
+            else:
+                sys.modules["gateway"] = self._saved_gateway
         sys.modules.pop("gateway.wake", None)
 
     async def _dispatch(self, hook, event, gateway=None):
@@ -1742,7 +1743,10 @@ class PluginDispatchTest(unittest.TestCase):
         repo_root = Path.home() / ".hermes" / "hermes-agent"
         if str(repo_root) not in sys.path:
             sys.path.insert(0, str(repo_root))
-        from approval import clarify_gateway as real_clarify
+        try:
+            from approval import clarify_gateway as real_clarify
+        except ImportError:
+            self.skipTest("requires a local Hermes checkout (approval.clarify_gateway)")
 
         prompt_opened = threading.Event()
 
