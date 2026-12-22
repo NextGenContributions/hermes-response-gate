@@ -31,8 +31,14 @@ each message it picks one mode:
 
 ## Install (Hermes)
 
-1. Place the repository directory at `~/.hermes/plugins/hermes-response-gate`.
-2. Scope it in `config.yaml` under `plugins.entries.hermes-response-gate.settings`
+The repository is public — install directly (tracked git install, 24h auto-update on by default):
+
+   ```bash
+   hermes plugins install NextGenContributions/hermes-response-gate --enable
+   # per profile: hermes --profile <name> plugins install NextGenContributions/hermes-response-gate --enable
+   ```
+
+1. Scope it in `config.yaml` under `plugins.entries.hermes-response-gate.settings`
    (use `hermes config set --force …`; never hand-edit config.yaml). At minimum:
 
    ```bash
@@ -42,10 +48,10 @@ each message it picks one mode:
    hermes config set --force plugins.entries.hermes-response-gate.settings.decision_model google/gemini-decision-2
    ```
 
-3. Ensure the Decisions API key (e.g. `OPENROUTER_API_KEY`) and the platform bot
+2. Ensure the Decisions API key (e.g. `OPENROUTER_API_KEY`) and the platform bot
    token (e.g. `SLACK_BOT_TOKEN`) are in the gateway environment or
    `~/.hermes/.env`.
-4. Hot-reload without a gateway restart:
+3. Hot-reload without a gateway restart:
 
    ```bash
    hermes plugins disable hermes-response-gate && hermes plugins enable hermes-response-gate

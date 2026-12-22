@@ -35,21 +35,45 @@ flowchart TD
 
 ## Install and configure
 
-1. Place this directory in your Hermes plugins folder (`~/.hermes/plugins/hermes-response-gate`).
-2. Configure `~/.hermes/config.yaml` under `plugins.entries.hermes-response-gate.settings` (or use `hermes config set`):
+This repository is public, so install it directly — no manual folder copy:
+
+```bash
+hermes plugins install NextGenContributions/hermes-response-gate --enable
+```
+
+For a specific profile, prefix with `--profile` (or use that profile's wrapper):
+
+```bash
+hermes --profile <name> plugins install NextGenContributions/hermes-response-gate --enable
+```
+
+`--enable` installs and enables in one step; the running gateway hot-reloads its plugin hooks. Installing this way creates a **tracked git install**: the gateway re-checks GitHub every 24h (`plugins.auto_update_check_hours`) and applies updates unattended (`plugins.auto_apply`, on by default) through the same security scan, loading new code in new sessions. Verify anytime:
+
+```bash
+hermes plugins check-updates          # want: class git at the latest SHA
+hermes plugins doctor hermes-response-gate
+```
+
+1. Configure `~/.hermes/config.yaml` under `plugins.entries.hermes-response-gate.settings` (never hand-edit; use `hermes config set`, or the interactive `hermes plugins config hermes-response-gate`):
 
 ```bash
 hermes config set --force plugins.entries.hermes-response-gate.settings.mode chime
 hermes config set --force plugins.entries.hermes-response-gate.settings.platforms '["slack"]'
 hermes config set --force plugins.entries.hermes-response-gate.settings.chat_ids '["C0123456789"]'
+hermes config set --force plugins.entries.hermes-response-gate.settings.decision_model google/gemini-decision-2
 ```
 
-3. Ensure your API key (e.g. `OPENROUTER_API_KEY`) and Slack bot token (`SLACK_BOT_TOKEN`, if using Slack) are set in the gateway environment or `~/.hermes/.env`.
-4. Reload the plugin:
+   Scope `chat_ids` explicitly — empty means every chat on the listed platforms.
+
+2. Ensure your API key (e.g. `OPENROUTER_API_KEY`) and Slack bot token (`SLACK_BOT_TOKEN`, if using Slack) are set in the gateway environment or `~/.hermes/.env`.
+
+3. If you changed settings after enabling (or installed without `--enable`), reload:
 
 ```bash
 hermes plugins disable hermes-response-gate && hermes plugins enable hermes-response-gate
 ```
+
+Manual fallback (offline/air-gapped or debugging): clone the repo into the profile's plugins folder (`~/.hermes/plugins/hermes-response-gate`), then run `hermes plugins adopt hermes-response-gate` once so updates track git instead of classifying the copy as self-cloned.
 
 ### Portable Agent Plugins v1 package
 
