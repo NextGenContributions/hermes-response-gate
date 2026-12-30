@@ -371,6 +371,32 @@ class GateTest(unittest.TestCase):
         self.assertFalse(decision.reply_clipped)
         self.assertTrue(decision.chime)
 
+    def test_one_to_one_transcript_continuation_unlocks_reply_after_window_expires(self):
+        """Regression (2026-12-30): a domain question in a thread whose recent
+        transcript is only the sender + the bot (16h after the last reply, so
+        ``can_reply`` expired) earned an options card instead of an answer.
+        The live scores from that incident, replayed: fit .93 chime .79
+        engaging .59 direct .31 intent=domain_question -> prompt without the
+        continuation signal, direct reply with it."""
+        engine = gate.Gate(
+            api_key="sk-test",
+            poster=lambda *_args, **_kwargs: _answer(
+                0.9275, 0.786, "technical", direct_reply=0.311, engaging=0.588,
+                intent="domain_question",
+            ),
+        )
+        text = "how does the backup tool store its credential in the config, and where is the key kept?"
+        clipped = engine.evaluate(text, can_reply=False, seconds_since_engaged=58685.1)
+        self.assertEqual(clipped.mode, "prompt")
+        decision = engine.evaluate(
+            text, can_reply=False, transcript_continuation=True,
+            seconds_since_engaged=58685.1,
+        )
+        self.assertEqual(decision.mode, "reply")
+        self.assertFalse(decision.can_reply)  # raw state value stays honest in the log
+        self.assertTrue(decision.transcript_continuation)
+        self.assertFalse(decision.reply_clipped)
+
     def test_imperative_tasks_override_peer_chat_but_reports_do_not(self):
         engine = gate.Gate(api_key="sk-test", poster=lambda *_: _answer(
             0.2, 0.1, "technical", engaging=0.2, intent="peer_chat",
@@ -616,6 +642,45 @@ class ThreadStateTest(unittest.TestCase):
             self.assertLess(state.seconds_since_bot_activity(key), 5.0)
 
 
+class TranscriptContinuationTest(unittest.TestCase):
+    """The 1:1 transcript signal: one human + the bot in the recent window."""
+
+    def test_one_human_and_bot_is_a_continuation(self):
+        transcript = "\n".join([
+            "- 18:44 U1 (human): approved now",
+            "- 18:44 U9 (bot): that explains it",
+            "- 18:45 U1 (human): and the other one?",
+            "- 18:46 U9 (bot): covered",
+        ])
+        self.assertTrue(threads.transcript_continuation(transcript))
+
+    def test_a_second_human_breaks_it(self):
+        transcript = "\n".join([
+            "- 18:44 U1 (human): approved now",
+            "- 18:44 U9 (bot): that explains it",
+            "- 18:45 U2 (human): same question here",
+            "- 18:46 U9 (bot): covered",
+        ])
+        self.assertFalse(threads.transcript_continuation(transcript))
+
+    def test_bot_must_have_spoken(self):
+        transcript = "- 18:44 U1 (human): just me talking to myself"
+        self.assertFalse(threads.transcript_continuation(transcript))
+
+    def test_window_trims_older_humans(self):
+        lines = ["- 10:00 U2 (human): old peer message"]
+        lines += [f"- 10:{i:02d} U1 (human): follow up {i}" for i in range(1, 6)]
+        lines += [f"- 11:{i:02d} U9 (bot): answer {i}" for i in range(1, 6)]
+        transcript = "\n".join(lines)
+        self.assertFalse(threads.transcript_continuation(transcript, window=20))
+        self.assertTrue(threads.transcript_continuation(transcript, window=10))
+
+    def test_empty_and_unparseable_transcripts_are_not_continuations(self):
+        self.assertFalse(threads.transcript_continuation(""))
+        self.assertFalse(threads.transcript_continuation("no transcript lines here"))
+        self.assertFalse(threads.transcript_continuation("- U1 (human): x", window=0))
+
+
 class _Event:
     """Minimal MessageEvent stand-in for context fetches."""
 
@@ -815,6 +880,7 @@ class PluginDispatchTest(unittest.TestCase):
                     "text": text,
                     "transcript": kwargs.get("transcript", ""),
                     "can_reply": kwargs.get("can_reply", False),
+                    "transcript_continuation": kwargs.get("transcript_continuation", False),
                     "prior_offers": kwargs.get("prior_offers", 0),
                     "prior_engaged": kwargs.get("prior_engaged", 0),
                     "reply_to_is_own_message": kwargs.get("reply_to_is_own_message", False),
@@ -835,12 +901,13 @@ class PluginDispatchTest(unittest.TestCase):
                     threshold=self.threshold, fit_threshold=self.fit_threshold,
                     engaging_threshold=self.engaging_threshold,
                     reply_threshold=self.reply_threshold,
-                    can_reply=bool(kwargs.get("can_reply", False)),
+                    can_reply=bool(kwargs.get("can_reply", False) or kwargs.get("transcript_continuation", False)),
                 )
                 return gate.Decision(
                     chime=(mode != "silent"), mode=mode, latest_message=text,
                     fit=fit_val, engaging=eng, chime_probability=chime_val, direct_reply_probability=score,
                     reply_clipped=clipped, can_reply=bool(kwargs.get("can_reply", False)),
+                    transcript_continuation=bool(kwargs.get("transcript_continuation", False)),
                     intent=intent_val, topic="budgeting", decided_by="model",
                 )
 
@@ -1006,6 +1073,94 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertIn("direct", third["reason"])
         self.assertEqual(len(self.wakes), 1)
         self.assertEqual(self.prompts, [])
+
+    def test_question_in_one_to_one_thread_replies_directly_without_recent_engagement(self):
+        """Regression (2026-12-30): the sender + bot are the only voices in the
+        recent transcript, but the reply window expired — a domain question
+        must be answered directly, not offered as a choice card."""
+        module, hook = self._load(
+            intent="domain_question", direct_reply=0.31, engaging=0.59,
+            overrides={"reply_min_gap_seconds": 0},
+        )
+
+        async def one_to_one_context(*_args, **_kwargs):
+            return (
+                "- 18:44 Alex (human): approved now\n"
+                "- 18:44 athena (bot): that explains it\n"
+                "- 18:45 Alex (human): and the token one?",
+                3, "slack_api:replies=3",
+            )
+
+        module.fetch_context = one_to_one_context
+        result = asyncio.run(self._dispatch(
+            hook, _FakeEvent("how does it store the PAT?", message_id="m1")
+        ))
+        self.assertIn("direct", result["reason"])
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.wakes), 1)
+        self.assertFalse(module.evaluations[0]["can_reply"])
+        self.assertTrue(module.evaluations[0]["transcript_continuation"])
+
+    def test_direct_replies_coalesce_while_the_session_is_busy(self):
+        """While Hermes is mid-turn, each follow-up used to stack its own FIFO
+        wake (one stale cascade per message). Busy-session replies now collect
+        and go out as ONE wake — newest as trigger, earlier ones as context —
+        once the session frees."""
+        module, hook = self._load(
+            intent="follow_up_to_bot", direct_reply=0.9, engaging=0.9,
+            overrides={
+                "reply_min_gap_seconds": 0,
+                "wake_busy_poll_seconds": 0.01,
+                "wake_busy_wait_seconds": 30,
+            },
+        )
+        gateway = _FakeGateway()
+        session_key = gateway._session_key_for_source(_FakeEvent("x").source)
+        gateway.adapter._active_sessions = {session_key: object()}
+
+        async def scenario():
+            results = []
+            for index, text in enumerate(["first follow-up", "second follow-up", "third follow-up"]):
+                results.append(await hook(
+                    event=_FakeEvent(text, message_id=f"m{index}"),
+                    gateway=gateway, session_store=None,
+                ))
+            # still busy: acknowledged (skip/direct) but nothing woken yet
+            self.assertEqual(self.wakes, [])
+            gateway.adapter._active_sessions.clear()
+            while (pending := getattr(module, "_PENDING", None)):
+                await asyncio.gather(*list(pending), return_exceptions=True)
+            return results
+
+        results = asyncio.run(scenario())
+        self.assertTrue(all("direct" in r["reason"] for r in results))
+        self.assertEqual(len(self.wakes), 1)  # coalesced, not cascaded
+        self.assertIn("third follow-up", self.wakes[0])
+        self.assertIn("second follow-up", self.wakes[0])  # earlier ones as context
+        self.assertIn("first follow-up", self.wakes[0])
+        self.assertEqual(self.prompts, [])
+
+    def test_permanent_wake_refusal_aborts_retries_immediately(self):
+        """A proven-permanent refusal (not_found) must not burn the whole
+        backoff window retrying a wake that can never be admitted."""
+        module, hook = self._load(
+            intent="directive_to_bot", direct_reply=0.9, engaging=0.9,
+            overrides={"reply_min_gap_seconds": 0},
+        )
+        module._WAKE_RETRY_DELAYS_SECONDS = (0.0, 0.0, 0.0)
+        attempts = []
+
+        class _Refusal(RuntimeError):
+            reason = "not_found"
+
+        async def refusing_wake(adapter, *, text, source=None, **kwargs):
+            attempts.append(text)
+            raise _Refusal("no such session")
+
+        sys.modules["gateway.wake"].deliver_wake = refusing_wake
+        result = asyncio.run(self._dispatch(hook, _FakeEvent("revisit the images now")))
+        self.assertIn("direct", result["reason"])
+        self.assertEqual(len(attempts), 1)
 
     def test_every_message_is_evaluated(self):
         module, hook = self._load()

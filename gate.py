@@ -612,6 +612,7 @@ class Decision:
     engaging_threshold: float = DEFAULT_ENGAGING_THRESHOLD
     reply_threshold: float = DEFAULT_REPLY_THRESHOLD
     can_reply: bool = False
+    transcript_continuation: bool = False
     reply_clipped: bool = False
     intent: str = ""
     topic: str = ""
@@ -777,6 +778,7 @@ class Gate:
         seconds_since_engaged: Optional[float] = None,
         seconds_since_bot_activity: Optional[float] = None,
         can_reply: bool = False,
+        transcript_continuation: bool = False,
         reply_to_is_own_message: bool = False,
         assistant_names: Optional[list[str]] = None,
         addressed_phrases: Optional[list[str]] = None,
@@ -785,6 +787,12 @@ class Gate:
     ) -> Decision:
         """Judge one message in its thread. Returns a Decision even when the call fails."""
         started = time.monotonic()
+        # A 1:1 transcript (one human + the bot in the recent window) is engagement
+        # evidence in its own right: the reply-unlock that ``can_reply`` (state
+        # stamps inside ``reply_window_seconds``) provides applies equally, even
+        # when the last exchange was hours ago. ``decision.can_reply`` keeps the
+        # raw state value so the log shows which signal unlocked the reply.
+        effective_can_reply = bool(can_reply or transcript_continuation)
         body = build_request(
             self.model,
             expertises=self.expertises,
@@ -798,7 +806,7 @@ class Gate:
             seconds_since_offer=seconds_since_offer,
             seconds_since_engaged=seconds_since_engaged,
             seconds_since_bot_activity=seconds_since_bot_activity,
-            assistant_recently_engaged=can_reply,
+            assistant_recently_engaged=effective_can_reply,
             reply_to_is_own_message=reply_to_is_own_message,
             assistant_names=assistant_names,
             addressed_phrases=addressed_phrases,
@@ -819,6 +827,7 @@ class Gate:
             engaging_threshold=self.engaging_threshold,
             reply_threshold=self.reply_threshold,
             can_reply=bool(can_reply),
+            transcript_continuation=bool(transcript_continuation),
             transcript_messages=transcript_messages,
             prior_offers=prior_offers,
             prior_engaged=prior_engaged,
@@ -855,7 +864,7 @@ class Gate:
                         fit_threshold=self.fit_threshold,
                         engaging_threshold=self.engaging_threshold,
                         reply_threshold=self.reply_threshold,
-                        can_reply=can_reply,
+                        can_reply=effective_can_reply,
                         prior_thread_activity=bool(thread_id and (
                             prior_engaged > 0 or seconds_since_bot_activity is not None
                         )),
@@ -876,7 +885,7 @@ class Gate:
                         )
                     ):
                         step_in, tb_cost = self._evaluate_tiebreak(
-                            latest_message, transcript=transcript, can_reply=can_reply,
+                            latest_message, transcript=transcript, can_reply=effective_can_reply,
                         )
                         if tb_cost is not None:
                             decision.cost = (decision.cost or 0.0) + tb_cost
@@ -892,12 +901,12 @@ class Gate:
                                 addressed_after_tb = answers.intent in ADDRESSED_INTENTS
                                 if (
                                     addressed_after_tb
-                                    or (want_reply and can_reply)
-                                    or (answers.intent in QUESTION_INTENTS and can_reply)
+                                    or (want_reply and effective_can_reply)
+                                    or (answers.intent in QUESTION_INTENTS and effective_can_reply)
                                 ):
                                     mode, reply_clipped = MODE_REPLY, False
                                 else:
-                                    mode, reply_clipped = MODE_PROMPT, bool(want_reply and not can_reply)
+                                    mode, reply_clipped = MODE_PROMPT, bool(want_reply and not effective_can_reply)
                                 tb_decision = "engage"
                             else:
                                 tb_decision = "skip"

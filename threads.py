@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -53,6 +54,35 @@ def _clock(ts: str) -> str:
     except (TypeError, ValueError):
         return ""
     return time.strftime("%H:%M", time.localtime(seconds))
+
+
+_TRANSCRIPT_LINE = re.compile(r"^- (?:\d{2}:\d{2} )?(.+?) \((bot|human)\): ")
+
+
+def transcript_continuation(transcript: str, *, window: int = 10) -> bool:
+    """True when the recent transcript is a 1:1 exchange between one human and the bot.
+
+    Parses :func:`format_message` lines (``- HH:MM author (bot|human): text``) and
+    looks at the last ``window`` of them: the bot must have spoken, and exactly one
+    distinct human author must have spoken — the trigger message itself is excluded
+    from the transcript, so that one human is the person continuing the exchange and
+    nobody else is in the conversation. Authors are compared by transcript identity
+    only (Slack ids or display names, whichever the fetch returned); no matching
+    against the trigger author is attempted, because the two need not agree in form.
+    """
+    if window <= 0:
+        return False
+    parsed: list[tuple[str, str]] = []
+    for line in str(transcript or "").splitlines():
+        match = _TRANSCRIPT_LINE.match(line)
+        if match:
+            parsed.append((match.group(1), match.group(2)))
+    recent = parsed[-window:]
+    if not recent:
+        return False
+    bot_spoke = any(kind == "bot" for _author, kind in recent)
+    humans = {author for author, kind in recent if kind == "human"}
+    return bot_spoke and len(humans) == 1
 
 
 def format_message(message: dict[str, Any]) -> str:

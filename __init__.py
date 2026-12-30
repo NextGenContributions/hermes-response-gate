@@ -58,7 +58,7 @@ from .gate import (
 )
 from .options import DEFAULT_OPTIONS_MODEL, draft_options
 from .prompt import ANSWERED, send_choice_prompt
-from .threads import ThreadState, fetch_context, resolve_slack_token, thread_key
+from .threads import ThreadState, fetch_context, resolve_slack_token, thread_key, transcript_continuation
 
 logger = logging.getLogger("hermes_plugins.hermes_response_gate")  # "hermes_plugins" prefix => gateway.log
 
@@ -173,7 +173,8 @@ def _note_root_engagement(
         )
 
 
-_WAKE_RETRY_DELAYS_SECONDS = (5.0, 30.0)
+_WAKE_RETRY_DELAYS_SECONDS = (5.0, 15.0, 30.0, 60.0, 120.0, 300.0)
+_WAKE_PERMANENT_REASONS = frozenset({"not_found", "invalid_params"})
 
 
 async def _deliver_wake_with_retries(adapter: Any, source: Any, text: str) -> None:
@@ -182,7 +183,10 @@ async def _deliver_wake_with_retries(adapter: Any, source: Any, text: str) -> No
     ``deliver_wake`` raises ``WakeNotAccepted`` when the session cannot admit the
     turn yet; a follow-up sent while a long task runs must not be dropped just
     because the first admission raced the busy session. Runs in a spawned task,
-    so the backoff never stalls ingress.
+    so the backoff never stalls ingress. The window covers ~9 minutes of refusal
+    (busy sessions clear on their own — see ``gateway/wake.py``); a refusal proven
+    permanent (``not_found`` / ``invalid_params``, or ``exc.permanent``) aborts at
+    once instead of burning the whole window.
     """
     from gateway.wake import deliver_wake
 
@@ -191,10 +195,33 @@ async def _deliver_wake_with_retries(adapter: Any, source: Any, text: str) -> No
         try:
             await deliver_wake(adapter, text=text, source=source, notification_category="result")
             return
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "permanent", False) or getattr(exc, "reason", None) in _WAKE_PERMANENT_REASONS:
+                raise
             if not delays:
                 raise
             await asyncio.sleep(delays.pop(0))
+
+
+def _session_busy(gateway: Any, adapter: Any, source: Any) -> bool:
+    """True when the session behind ``source`` is running a turn right now.
+
+    Reads the adapter's ``_active_sessions`` guard map (the same map the busy
+    handler consults) keyed by the gateway's own session key. Any missing piece
+    (no keyer, no map) reads as not busy — the wake path then behaves exactly as
+    before, with FIFO admission / refusal retries covering the busy case.
+    """
+    if adapter is None:
+        return False
+    keyer = getattr(gateway, "_session_key_for_source", None)
+    if not callable(keyer):
+        return False
+    try:
+        session_key = keyer(source)
+    except Exception:  # noqa: BLE001 - busy detection must never break dispatch
+        return False
+    active = getattr(adapter, "_active_sessions", None)
+    return isinstance(active, dict) and bool(session_key) and session_key in active
 
 
 class _EventView:
@@ -280,6 +307,9 @@ class _Settings:
         self.reply_threshold = _num(get("reply_threshold", DEFAULT_REPLY_THRESHOLD), DEFAULT_REPLY_THRESHOLD, float)
         self.reply_window_seconds = _num(get("reply_window_seconds", 1800), 1800.0, float)
         self.reply_min_gap_seconds = _num(get("reply_min_gap_seconds", 10), 10.0, float)
+        self.continuation_window_messages = _num(get("continuation_window_messages", 10), 10, int)
+        self.wake_busy_wait_seconds = _num(get("wake_busy_wait_seconds", 1800), 1800.0, float)
+        self.wake_busy_poll_seconds = _num(get("wake_busy_poll_seconds", 2.0), 2.0, float)
         self.profile_name = _profile_name(ctx)
         configured_names = [n.strip() for n in _strings(get("bot_names", None)) if n.strip()]
         self.bot_names = configured_names or ([self.profile_name] if self.profile_name else [])
@@ -456,6 +486,7 @@ def build_reply_directive(
     chat_name: str = "",
     bot_name: str = "",
     style: str = STYLE_FULL,
+    also_said: Optional[list[str]] = None,
 ) -> str:
     """The wake message for a direct in-thread reply (no options prompt)."""
     bot_name = bot_name or settings.bot_display_name
@@ -464,6 +495,13 @@ def build_reply_directive(
     label = settings.expertise_label
     topic_phrase = f"an active {label} conversation" if settings.expertises else "an active conversation"
     task = "Answer the newest message directly in this thread, grounded in the conversation below."
+    meanwhile = ""
+    if also_said:
+        lines = "\n".join(f"- {item}" for item in also_said)
+        meanwhile = (
+            f"\nMessages that arrived while the session was busy (oldest first; the newest "
+            f"message below supersedes them — answer it, using these only as context, in one reply):\n{lines}\n"
+        )
     if _DIRECTIVE_PATTERNS.search(trigger_text):
         task = (
             "If the newest message only asks you to answer directly, re-read this Slack thread and "
@@ -481,6 +519,7 @@ def build_reply_directive(
         f"- For a fact check or research: say what you verified and cite the source; where you "
         f"cannot verify a number, say what you would need instead of guessing.\n"
         f"- Never mention this gate, the decision model, or the reply mode.\n\n"
+        f"{meanwhile}"
         f"Recent conversation (oldest → newest):\n{transcript or '(no earlier messages fetched)'}\n\n"
         f"Newest message from {author or 'a participant'}: \"{trigger_text}\"\n"
         f"{f'Chat: {chat_name}' if chat_name else ''}\n"
@@ -532,19 +571,55 @@ async def send_direct_reply(
     gate: Any = None,
 ) -> bool:
     """Wake the agent to reply directly in-thread without posting an options prompt."""
+    return await _send_direct_batch(
+        adapter=adapter, settings=settings, state=state, key=key, gate=gate,
+        entries=[{
+            "source": source, "decision": decision, "transcript": transcript,
+            "trigger_text": trigger_text, "message_id": message_id,
+        }],
+    )
+
+
+async def _send_direct_batch(
+    *,
+    adapter: Any,
+    settings: _Settings,
+    state: ThreadState,
+    key: str,
+    entries: list[dict[str, Any]],
+    gate: Any = None,
+) -> bool:
+    """Wake the agent once for a batch of direct-reply entries collected while busy.
+
+    The newest entry is the trigger; earlier entries rode along in the directive
+    as context, so one queued turn answers the whole burst instead of cascading
+    one stale wake per message. Every entry's decision is logged exactly once:
+    superseded entries as-is, the primary after its style call.
+    """
+    if not entries:
+        return False
+    primary = entries[-1]
+    source = primary["source"]
+    trigger_text = str(primary["trigger_text"])
+    transcript = str(primary["transcript"])
+    for entry in entries[:-1]:
+        log_fn = getattr(gate, "log", None) if gate is not None else None
+        if callable(log_fn):
+            log_fn(entry["decision"])
     style, style_cost = await _eval_style(gate, trigger_text, transcript=transcript)
     if style == STYLE_CLARIFY and _DIRECTIVE_PATTERNS.search(trigger_text):
         style = STYLE_FULL
-    _apply_style_and_log(gate, decision, style, style_cost)
+    _apply_style_and_log(gate, primary["decision"], style, style_cost)
     text = build_reply_directive(
         settings,
-        decision,
+        primary["decision"],
         transcript=transcript,
         trigger_text=trigger_text,
         author=str(getattr(source, "user_name", "") or getattr(source, "user_id", "") or ""),
         chat_name=str(getattr(source, "chat_name", "") or ""),
         bot_name=settings.bot_display_name,
         style=style,
+        also_said=[str(entry["trigger_text"]) for entry in entries[:-1]] or None,
     )
     # Record engagement BEFORE the wake: deliver_wake can block for minutes behind
     # a busy session (or refuse admission outright), and follow-ups arriving in
@@ -554,13 +629,22 @@ async def send_direct_reply(
     # The root-thread mirror deliberately does not stamp last_reply: the burst-gap
     # guard reads seconds_since_reply on the thread key, and a child reply sent
     # seconds after the root post must not be suppressed as a double-text burst.
-    state.note_engaged(key, choice="direct_reply", direct_reply=True)
-    _note_root_engagement(state, source, message_id, choice="direct_reply", direct_reply=False)
+    for entry in entries:
+        state.note_engaged(key, choice="direct_reply", direct_reply=True)
+        _note_root_engagement(
+            state, entry["source"], str(entry.get("message_id") or ""),
+            choice="direct_reply", direct_reply=False,
+        )
     try:
         await _deliver_wake_with_retries(adapter, source, text)
     except Exception as exc:  # noqa: BLE001 - log, never raise into the task
         logger.warning("hermes-response-gate: direct reply wake failed in thread=%s: %s", key, exc)
         return False
+    if len(entries) > 1:
+        logger.info(
+            "hermes-response-gate: coalesced %d direct replies queued while busy in thread=%s into one wake",
+            len(entries), key,
+        )
     return True
 
 
@@ -714,6 +798,61 @@ def register(ctx):  # noqa: ANN001 - PluginContext
         _PENDING.add(task)
         task.add_done_callback(_PENDING.discard)
 
+    # Direct-reply wakes coalesce per *session* while that session is busy: a
+    # message arriving mid-turn keeps its 👀 ack, but instead of stacking one
+    # FIFO wake per message (each frozen at decision time, each answering a
+    # staler question than the last), entries collect here and a single wake —
+    # newest message as trigger, earlier ones as context — goes out once the
+    # session frees. The worker key is the session's own thread identity, not
+    # the state key: top-level posts share a channel state key but are
+    # different sessions and must never be merged into one wake.
+    _direct_pending: dict[str, list[dict[str, Any]]] = {}
+    _direct_workers: set[str] = set()
+
+    async def _direct_worker(worker_key: str) -> None:
+        try:
+            while True:
+                entries = _direct_pending.get(worker_key) or []
+                if not entries:
+                    return
+                first = entries[0]
+                waited = 0.0
+                poll = max(float(settings.wake_busy_poll_seconds), 0.01)
+                while waited < float(settings.wake_busy_wait_seconds) and _session_busy(
+                    first["gateway"], first["adapter"], first["source"]
+                ):
+                    await asyncio.sleep(poll)
+                    waited += poll
+                if waited and _session_busy(first["gateway"], first["adapter"], first["source"]):
+                    logger.info(
+                        "hermes-response-gate: session still busy after %.0fs in thread=%s "
+                        "-> waking anyway (%d queued), FIFO admission orders the turn",
+                        waited, first["key"], len(entries),
+                    )
+                batch = _direct_pending.get(worker_key) or []
+                _direct_pending[worker_key] = []
+                if not batch:
+                    return
+                await _send_direct_batch(
+                    adapter=batch[-1]["adapter"], settings=settings, state=state,
+                    key=batch[-1]["key"], entries=batch, gate=gate,
+                )
+        finally:
+            _direct_workers.discard(worker_key)
+
+    def _enqueue_direct_reply(
+        *, gateway: Any, adapter: Any, source: Any, key: str, decision: Any,
+        transcript: str, trigger_text: str, message_id: str, worker_key: str,
+    ) -> None:
+        _direct_pending.setdefault(worker_key, []).append({
+            "gateway": gateway, "adapter": adapter, "source": source, "key": key,
+            "decision": decision, "transcript": transcript,
+            "trigger_text": trigger_text, "message_id": message_id,
+        })
+        if worker_key not in _direct_workers:
+            _direct_workers.add(worker_key)
+            _spawn(_direct_worker(worker_key))
+
     async def _decide_and_offer(
         *, gateway: Any, adapter: Any, event: Any, source: Any, text: str,
         platform: str, chat_id: str, key: str, allow_replay: bool = True,
@@ -744,6 +883,14 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             and seconds_since_bot_activity is not None
             and seconds_since_bot_activity <= float(settings.reply_window_seconds)
         )
+        # Transcript evidence independent of the state stamps: when the recent
+        # window is one human talking with the bot (nobody else recently), a
+        # question in this thread is a continuation of that exchange even if
+        # the last reply was hours ago and ``can_reply`` has expired. Without
+        # this, such a question earns a choice card mid-conversation.
+        continuation = transcript_continuation(
+            transcript, window=settings.continuation_window_messages,
+        )
         decision = await asyncio.to_thread(
             gate.evaluate, text,
             platform=platform,
@@ -759,6 +906,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             seconds_since_engaged=seconds_since_engaged,
             seconds_since_bot_activity=seconds_since_bot_activity,
             can_reply=can_reply,
+            transcript_continuation=continuation,
             reply_to_is_own_message=bool(getattr(event, "reply_to_is_own_message", False)),
             assistant_names=settings.bot_names,
             addressed_phrases=settings.mention_patterns,
@@ -832,17 +980,22 @@ def register(ctx):  # noqa: ANN001 - PluginContext
                 return {"action": "skip", "reason": "hermes-response-gate: direct reply suppressed (burst-gap)"}
             _spawn(_fire_reaction(adapter=adapter, source=source, event=event, settings=settings, key=key))
             logger.info(
-                "hermes-response-gate: mode=reply thread=%s fit=%.2f engaging=%.2f chime=%.2f reply=%.2f intent=%s topic=%s %s latency=%sms cost=%s -> direct wake",
+                "hermes-response-gate: mode=reply thread=%s fit=%.2f engaging=%.2f chime=%.2f reply=%.2f intent=%s topic=%s %s latency=%sms cost=%s%s -> direct wake",
                 key, decision.fit or 0.0, getattr(decision, "engaging", None) or 0.0,
                 decision.chime_probability or 0.0,
                 decision.direct_reply_probability or 0.0, getattr(decision, "intent", "") or "-",
                 decision.topic or "-",
                 context_note, decision.latency_ms, decision.cost,
+                " continuation=1:1" if continuation else "",
             )
-            _spawn(send_direct_reply(
-                adapter=adapter, source=source, settings=settings, state=state, key=key,
-                decision=decision, transcript=transcript, trigger_text=text, message_id=message_id, gate=gate,
-            ))
+            raw_thread_id = str(getattr(source, "thread_id", "") or "")
+            session_thread = raw_thread_id if (raw_thread_id and raw_thread_id != message_id) else message_id
+            _enqueue_direct_reply(
+                gateway=gateway, adapter=adapter, source=source, key=key,
+                decision=decision, transcript=transcript, trigger_text=text,
+                message_id=message_id,
+                worker_key=f"{platform}:{chat_id}:{session_thread}",
+            )
             return {
                 "action": "skip",
                 "reason": f"hermes-response-gate: direct {settings.expertise_label} reply",
