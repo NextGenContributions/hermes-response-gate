@@ -1,5 +1,5 @@
 name: hermes-response-gate
-version: "7.2.1"
+version: "7.2.2"
 description: >-
   Thread-aware reply-mode gate with mention bypass, engagement detection, decision chain
   (gate -> borderline tie-break -> response style), and reactions.
@@ -84,6 +84,18 @@ config_schema:
     type: int
     default: 10
     description: Minimum seconds between direct replies in the same thread (suppresses rapid double-text bursts).
+  continuation_window_messages:
+    type: int
+    default: 10
+    description: Recent transcript lines inspected for a 1:1 exchange (one human + the bot). A question there is a continuation and is answered directly even after reply_window_seconds expired.
+  wake_busy_wait_seconds:
+    type: int
+    default: 1800
+    description: Max seconds a direct-reply wake waits for a busy session before waking anyway (FIFO admission orders the turn). Messages arriving meanwhile coalesce into the one wake.
+  wake_busy_poll_seconds:
+    type: float
+    default: 2.0
+    description: Poll interval while waiting for a busy session to free up.
   bot_names:
     type: list
     default: []
