@@ -1,5 +1,5 @@
 name: hermes-response-gate
-version: "7.2.3"
+version: "7.2.4"
 description: >-
   Thread-aware reply-mode gate with mention bypass, engagement detection, decision chain
   (gate -> borderline tie-break -> response style), and reactions.
@@ -79,7 +79,7 @@ config_schema:
   reply_window_seconds:
     type: int
     default: 1800
-    description: Seconds after an answered prompt or direct reply during which direct replies are allowed.
+    description: "0 disables the ever-engaged direct-reply unlock; any positive value enables it. Engagement no longer expires with elapsed time (kept for compatibility)."
   reply_min_gap_seconds:
     type: int
     default: 10
