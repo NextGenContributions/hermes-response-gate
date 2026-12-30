@@ -224,6 +224,24 @@ def _session_busy(gateway: Any, adapter: Any, source: Any) -> bool:
     return isinstance(active, dict) and bool(session_key) and session_key in active
 
 
+def _busy_mode_interrupt(gateway: Any, source: Any) -> bool:
+    """True when the gateway's busy-input mode for ``source`` is ``interrupt``.
+
+    A normal (non-internal) message dispatched while a turn runs is then handled
+    by the gateway's busy handler: the running turn is interrupted and the new
+    message queued as the next turn — the same thing tagging the bot achieves.
+    Internal wakes (``deliver_wake``) explicitly never interrupt. Missing
+    resolver reads as not-interrupt (coalescing path), the safe default.
+    """
+    getter = getattr(gateway, "_effective_busy_input_mode", None)
+    if not callable(getter):
+        return False
+    try:
+        return str(getter(source) or "").strip().lower() == "interrupt"
+    except Exception:  # noqa: BLE001 - busy-mode lookup must never break dispatch
+        return False
+
+
 class _EventView:
     """The bits of a ``MessageEvent`` the context fetcher needs, for a replayed message."""
 
@@ -305,6 +323,7 @@ class _Settings:
         self.fit_threshold = _num(get("fit_threshold", DEFAULT_THRESHOLD), DEFAULT_THRESHOLD, float)
         self.engaging_threshold = _num(get("engaging_threshold", DEFAULT_ENGAGING_THRESHOLD), DEFAULT_ENGAGING_THRESHOLD, float)
         self.reply_threshold = _num(get("reply_threshold", DEFAULT_REPLY_THRESHOLD), DEFAULT_REPLY_THRESHOLD, float)
+        self.continuation_threshold = _num(get("continuation_threshold", 0.6), 0.6, float)
         self.reply_window_seconds = _num(get("reply_window_seconds", 1800), 1800.0, float)
         self.reply_min_gap_seconds = _num(get("reply_min_gap_seconds", 10), 10.0, float)
         self.continuation_window_messages = _num(get("continuation_window_messages", 10), 10, int)
@@ -763,6 +782,7 @@ def register(ctx):  # noqa: ANN001 - PluginContext
         fit_threshold=settings.fit_threshold,
         engaging_threshold=settings.engaging_threshold,
         reply_threshold=settings.reply_threshold,
+        continuation_threshold=settings.continuation_threshold,
         fail_open=settings.fail_open,
         timeout=settings.timeout,
         log_path=settings.log_path,
@@ -883,11 +903,12 @@ def register(ctx):  # noqa: ANN001 - PluginContext
             and seconds_since_bot_activity is not None
             and seconds_since_bot_activity <= float(settings.reply_window_seconds)
         )
-        # Transcript evidence independent of the state stamps: when the recent
-        # window is one human talking with the bot (nobody else recently), a
-        # question in this thread is a continuation of that exchange even if
-        # the last reply was hours ago and ``can_reply`` has expired. Without
-        # this, such a question earns a choice card mid-conversation.
+        # Transcript hint independent of the state stamps: when the recent
+        # window is one human talking with the bot (nobody else recently), pass
+        # that to the model as state evidence for its ``continuation`` answer.
+        # The model judges whether the newest message continues the exchange
+        # with the assistant — which also covers windows where another human
+        # spoke but the assistant is still the author's current interlocutor.
         continuation = transcript_continuation(
             transcript, window=settings.continuation_window_messages,
         )
@@ -980,14 +1001,40 @@ def register(ctx):  # noqa: ANN001 - PluginContext
                 return {"action": "skip", "reason": "hermes-response-gate: direct reply suppressed (burst-gap)"}
             _spawn(_fire_reaction(adapter=adapter, source=source, event=event, settings=settings, key=key))
             logger.info(
-                "hermes-response-gate: mode=reply thread=%s fit=%.2f engaging=%.2f chime=%.2f reply=%.2f intent=%s topic=%s %s latency=%sms cost=%s%s -> direct wake",
+                "hermes-response-gate: mode=reply thread=%s fit=%.2f engaging=%.2f chime=%.2f reply=%.2f cont=%s intent=%s topic=%s %s latency=%sms cost=%s%s -> direct wake",
                 key, decision.fit or 0.0, getattr(decision, "engaging", None) or 0.0,
                 decision.chime_probability or 0.0,
-                decision.direct_reply_probability or 0.0, getattr(decision, "intent", "") or "-",
+                decision.direct_reply_probability or 0.0,
+                f"{decision.continuation_probability:.2f}" if getattr(decision, "continuation_probability", None) is not None else "-",
+                getattr(decision, "intent", "") or "-",
                 decision.topic or "-",
                 context_note, decision.latency_ms, decision.cost,
-                " continuation=1:1" if continuation else "",
+                " continuation_hint=1:1" if continuation else "",
             )
+            if _session_busy(gateway, adapter, source) and _busy_mode_interrupt(gateway, source):
+                # Busy + interrupt mode: do not queue an internal wake (internal
+                # events never interrupt). Rewrite this message into the reply
+                # directive and let normal dispatch run the gateway's busy
+                # handler — the running turn is interrupted and this becomes
+                # the next turn, exactly what tagging the bot achieves.
+                style, style_cost = await _eval_style(gate, text, transcript=transcript)
+                if style == STYLE_CLARIFY and _DIRECTIVE_PATTERNS.search(text):
+                    style = STYLE_FULL
+                _apply_style_and_log(gate, decision, style, style_cost)
+                state.note_engaged(key, choice="direct_reply", direct_reply=True)
+                _note_root_engagement(state, source, message_id, choice="direct_reply", direct_reply=False)
+                directive = build_reply_directive(
+                    settings, decision,
+                    transcript=transcript, trigger_text=text,
+                    author=str(getattr(source, "user_name", "") or getattr(source, "user_id", "") or ""),
+                    chat_name=str(getattr(source, "chat_name", "") or ""),
+                    bot_name=settings.bot_display_name, style=style,
+                )
+                logger.info(
+                    "hermes-response-gate: session busy + busy_input_mode=interrupt in thread=%s "
+                    "-> rewrite dispatch (interrupts the running turn like a tag)", key,
+                )
+                return {"action": "rewrite", "text": directive}
             raw_thread_id = str(getattr(source, "thread_id", "") or "")
             session_thread = raw_thread_id if (raw_thread_id and raw_thread_id != message_id) else message_id
             _enqueue_direct_reply(

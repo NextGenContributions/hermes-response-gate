@@ -31,6 +31,7 @@ def _answer(
     direct_reply: float = 0.1,
     engaging: float = 0.1,
     intent: str = "finance_question",
+    continuation: float = 0.0,
 ) -> dict:
     return {
         "id": "gen-dec-test",
@@ -41,6 +42,7 @@ def _answer(
             "engaging": {"type": "noul", "noul": engaging},
             "chime_in": {"type": "noul", "noul": chime},
             "direct_reply": {"type": "noul", "noul": direct_reply},
+            "continuation": {"type": "noul", "noul": continuation},
             "intent": {"type": "choice", "choice": intent, "confidence": 0.8},
             "topic": {"type": "choice", "choice": topic, "confidence": 0.8},
         },
@@ -371,30 +373,40 @@ class GateTest(unittest.TestCase):
         self.assertFalse(decision.reply_clipped)
         self.assertTrue(decision.chime)
 
-    def test_one_to_one_transcript_continuation_unlocks_reply_after_window_expires(self):
-        """Regression (2026-12-30): a domain question in a thread whose recent
-        transcript is only the sender + the bot (16h after the last reply, so
-        ``can_reply`` expired) earned an options card instead of an answer.
-        The live scores from that incident, replayed: fit .93 chime .79
-        engaging .59 direct .31 intent=domain_question -> prompt without the
-        continuation signal, direct reply with it."""
-        engine = gate.Gate(
-            api_key="sk-test",
-            poster=lambda *_args, **_kwargs: _answer(
-                0.9275, 0.786, "technical", direct_reply=0.311, engaging=0.588,
-                intent="domain_question",
-            ),
+    def test_model_continuation_unlocks_reply_after_window_expires(self):
+        """Regression (2026-12-30, revised same day): a domain question in a
+        thread whose recent transcript is the sender + the bot (16h after the
+        last reply, so ``can_reply`` expired) earned an options card. The
+        unlock is the model's own ``continuation`` judgement — transcript
+        aware, so it also fires when another human spoke in the window but
+        the assistant is still the author's current interlocutor — while the
+        computed 1:1 hint alone (continuation scored low) no longer unlocks.
+        Live scores from that incident, replayed: fit .93 chime .79
+        engaging .59 direct .31 intent=domain_question."""
+        base = dict(
+            fit=0.9275, chime=0.786, topic="technical", direct_reply=0.311,
+            engaging=0.588, intent="domain_question",
         )
         text = "how does the backup tool store its credential in the config, and where is the key kept?"
-        clipped = engine.evaluate(text, can_reply=False, seconds_since_engaged=58685.1)
-        self.assertEqual(clipped.mode, "prompt")
+        hint_only = gate.Gate(
+            api_key="sk-test",
+            poster=lambda *_a, **_k: _answer(**base, continuation=0.2),
+        ).evaluate(text, can_reply=False, transcript_continuation=True, seconds_since_engaged=58685.1)
+        self.assertEqual(hint_only.mode, "prompt")  # hint alone does not unlock
+        engine = gate.Gate(
+            api_key="sk-test",
+            poster=lambda *_a, **_k: _answer(**base, continuation=0.88),
+        )
+        # No 1:1 hint (another human in the window) — the model still calls it
+        # a continuation, so it replies directly.
         decision = engine.evaluate(
-            text, can_reply=False, transcript_continuation=True,
+            text, can_reply=False, transcript_continuation=False,
             seconds_since_engaged=58685.1,
         )
         self.assertEqual(decision.mode, "reply")
         self.assertFalse(decision.can_reply)  # raw state value stays honest in the log
-        self.assertTrue(decision.transcript_continuation)
+        self.assertFalse(decision.transcript_continuation)
+        self.assertAlmostEqual(decision.continuation_probability, 0.88)
         self.assertFalse(decision.reply_clipped)
 
     def test_imperative_tasks_override_peer_chat_but_reports_do_not(self):
@@ -842,7 +854,7 @@ class PluginDispatchTest(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.prompt_result = {"answer": "Fact check this claim", "outcome": "answered"}
 
-    def _load(self, overrides=None, chime=True, direct_reply=0.1, engaging=0.1, fit=0.93, style="full", intent="finance_question", gate_cls=None):
+    def _load(self, overrides=None, chime=True, direct_reply=0.1, engaging=0.1, fit=0.93, style="full", intent="finance_question", continuation=0.0, gate_cls=None):
         import importlib.util
 
         spec = importlib.util.spec_from_file_location(
@@ -901,11 +913,13 @@ class PluginDispatchTest(unittest.TestCase):
                     threshold=self.threshold, fit_threshold=self.fit_threshold,
                     engaging_threshold=self.engaging_threshold,
                     reply_threshold=self.reply_threshold,
-                    can_reply=bool(kwargs.get("can_reply", False) or kwargs.get("transcript_continuation", False)),
+                    can_reply=bool(kwargs.get("can_reply", False)),
+                    continuation=continuation(kwargs) if callable(continuation) else continuation,
                 )
                 return gate.Decision(
                     chime=(mode != "silent"), mode=mode, latest_message=text,
                     fit=fit_val, engaging=eng, chime_probability=chime_val, direct_reply_probability=score,
+                    continuation_probability=continuation(kwargs) if callable(continuation) else continuation,
                     reply_clipped=clipped, can_reply=bool(kwargs.get("can_reply", False)),
                     transcript_continuation=bool(kwargs.get("transcript_continuation", False)),
                     intent=intent_val, topic="budgeting", decided_by="model",
@@ -1079,7 +1093,7 @@ class PluginDispatchTest(unittest.TestCase):
         recent transcript, but the reply window expired — a domain question
         must be answered directly, not offered as a choice card."""
         module, hook = self._load(
-            intent="domain_question", direct_reply=0.31, engaging=0.59,
+            intent="domain_question", direct_reply=0.31, engaging=0.59, continuation=0.9,
             overrides={"reply_min_gap_seconds": 0},
         )
 
@@ -1100,6 +1114,56 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertEqual(len(self.wakes), 1)
         self.assertFalse(module.evaluations[0]["can_reply"])
         self.assertTrue(module.evaluations[0]["transcript_continuation"])
+
+    def test_model_continuation_replies_even_with_another_human_in_the_window(self):
+        """The 1:1 hint is False here (a second human spoke recently), but the
+        decision model's continuation judgement — the assistant is still this
+        author's current interlocutor — unlocks the direct reply."""
+        module, hook = self._load(
+            intent="domain_question", direct_reply=0.31, engaging=0.59, continuation=0.9,
+            overrides={"reply_min_gap_seconds": 0},
+        )
+
+        async def busy_window_context(*_args, **_kwargs):
+            return (
+                "- 18:40 Sam (human): did the deploy finish?\n"
+                "- 18:44 Alex (human): approved now\n"
+                "- 18:44 athena (bot): that explains it\n"
+                "- 18:45 Alex (human): and the token one?",
+                4, "slack_api:replies=4",
+            )
+
+        module.fetch_context = busy_window_context
+        result = asyncio.run(self._dispatch(
+            hook, _FakeEvent("how does it store the PAT?", message_id="m1")
+        ))
+        self.assertIn("direct", result["reason"])
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.wakes), 1)
+        self.assertFalse(module.evaluations[0]["transcript_continuation"])  # hint off, still replied
+
+    def test_busy_interrupt_mode_rewrites_instead_of_queueing_a_wake(self):
+        """Busy session + ``busy_input_mode=interrupt`` (the live config): an
+        approved direct reply must interrupt the running turn like tagging the
+        bot does. Internal wakes can never interrupt, so the hook rewrites the
+        message into the reply directive and normal dispatch's busy handler
+        does the interrupting. No wake is queued."""
+        module, hook = self._load(
+            intent="follow_up_to_bot", direct_reply=0.9, engaging=0.9,
+            overrides={"reply_min_gap_seconds": 0},
+        )
+        gateway = _FakeGateway()
+        session_key = gateway._session_key_for_source(_FakeEvent("x").source)
+        gateway.adapter._active_sessions = {session_key: object()}
+        gateway._effective_busy_input_mode = lambda source: "interrupt"
+        result = asyncio.run(self._dispatch(
+            hook, _FakeEvent("stop that, do this instead", message_id="m1"), gateway=gateway,
+        ))
+        self.assertEqual(result["action"], "rewrite")
+        self.assertIn("stop that, do this instead", result["text"])
+        self.assertIn("direct reply", result["text"])
+        self.assertEqual(self.wakes, [])  # nothing queued behind the running turn
+        self.assertEqual(self.prompts, [])
 
     def test_direct_replies_coalesce_while_the_session_is_busy(self):
         """While Hermes is mid-turn, each follow-up used to stack its own FIFO
