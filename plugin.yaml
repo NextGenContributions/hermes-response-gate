@@ -1,5 +1,5 @@
 name: hermes-response-gate
-version: "7.2.2"
+version: "7.2.3"
 description: >-
   Thread-aware reply-mode gate with mention bypass, engagement detection, decision chain
   (gate -> borderline tie-break -> response style), and reactions.
@@ -84,10 +84,14 @@ config_schema:
     type: int
     default: 10
     description: Minimum seconds between direct replies in the same thread (suppresses rapid double-text bursts).
+  continuation_threshold:
+    type: float
+    default: 0.6
+    description: Model continuation score at/above which a message is treated as continuing an exchange with the assistant and answered directly, even after reply_window_seconds expired.
   continuation_window_messages:
     type: int
     default: 10
-    description: Recent transcript lines inspected for a 1:1 exchange (one human + the bot). A question there is a continuation and is answered directly even after reply_window_seconds expired.
+    description: Recent transcript lines inspected for the 1:1 hint (exactly one human + the bot) passed to the decision model as state evidence for its continuation judgement.
   wake_busy_wait_seconds:
     type: int
     default: 1800
