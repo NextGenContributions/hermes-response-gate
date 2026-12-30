@@ -367,6 +367,16 @@ class ThreadState:
         since = self.seconds_since_engaged(key)
         return since is not None and since <= float(window)
 
+    def has_engagement(self, key: str) -> bool:
+        """True when this thread EVER had an offer AND engagement, however long ago.
+
+        Engagement does not expire with time: a human returning the next day (or
+        later) to a thread the assistant has engaged in is continuing that
+        conversation, not starting a fresh one. ``has_recent_engagement`` above
+        is kept for callers/tests that still want the windowed check.
+        """
+        return self.offers(key) > 0 and self.engaged(key) > 0
+
     def prompt_pending_remaining(self, key: str) -> float:
         """Seconds a prompt is still expected to be answerable; 0 when none is pending."""
         until = self.entry(key).get("prompt_until")

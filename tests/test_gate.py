@@ -242,7 +242,7 @@ class BuildRequestTest(unittest.TestCase):
             latest_author="Alex", transcript="- Ann (human): margin was 71%", chat_name="test-channel",
             thread_id="1700000000.000001", prior_offers=1, prior_engaged=1,
             seconds_since_offer=120.0, seconds_since_engaged=45.0, seconds_since_bot_activity=30.0,
-            assistant_recently_engaged=True, reply_to_is_own_message=True,
+            assistant_previously_engaged=True, reply_to_is_own_message=True,
             assistant_names=["athena"], addressed_phrases=["hey athena", "athena,"],
         )
         self.assertEqual(body["state"]["expertises"], ["Finance"])
@@ -250,13 +250,14 @@ class BuildRequestTest(unittest.TestCase):
         self.assertIn("- Ann (human)", body["state"]["thread_transcript"])
         self.assertEqual(body["state"]["prior_offers_by_assistant"], 1)
         self.assertEqual(body["state"]["prior_engagements_in_thread"], 1)
-        self.assertEqual(body["state"]["seconds_since_last_engagement"], 45.0)
-        self.assertEqual(body["state"]["seconds_since_last_bot_activity"], 30.0)
+        self.assertNotIn("seconds_since_last_engagement", body["state"])  # gaps are audit-only, not sent
+        self.assertNotIn("seconds_since_last_bot_activity", body["state"])
+        self.assertNotIn("seconds_since_last_offer", body["state"])
         self.assertEqual(body["state"]["assistant_names"], ["athena"])
         self.assertEqual(body["state"]["addressed_phrases"], ["hey athena", "athena,"])
         self.assertIn("'athena'", body["questions"]["engaging"]["instructions"].lower())
         self.assertNotIn("herpie", body["questions"]["engaging"]["instructions"].lower())
-        self.assertTrue(body["state"]["assistant_recently_engaged"])
+        self.assertTrue(body["state"]["assistant_previously_engaged_in_thread"])
         self.assertTrue(body["state"]["reply_to_is_own_message"])
         self.assertEqual(body["questions"]["expertise_fit"]["type"], "noul")
         self.assertEqual(body["questions"]["engaging"]["type"], "noul")
@@ -1142,6 +1143,35 @@ class PluginDispatchTest(unittest.TestCase):
         self.assertEqual(len(self.wakes), 1)
         self.assertFalse(module.evaluations[0]["transcript_continuation"])  # hint off, still replied
 
+    def test_overnight_return_to_an_engaged_thread_still_replies_directly(self):
+        """Engagement is evergreen: humans sleep/return the next day, so
+        ``seconds_since_engaged`` must not expire the direct-reply unlock.
+        State seeded as engaged ~25h ago; continuation scored 0 (model does
+        not call it a continuation) — ever-engagement alone must still unlock
+        a direct reply for a question intent, with no choice card."""
+        import time as _time
+
+        key = threads.thread_key("slack", "C0EXAMPLE0", "T1")
+        (self.tmp / "state.json").write_text(json.dumps({
+            key: {
+                "offers": 1, "engaged": 3,
+                "last_engaged": _time.time() - 90000,
+                "last_offer": _time.time() - 90000,
+                "last_bot_activity": _time.time() - 90000,
+            }
+        }))
+        module, hook = self._load(
+            intent="domain_question", direct_reply=0.31, engaging=0.59, continuation=0.0,
+            overrides={"reply_min_gap_seconds": 0},
+        )
+        self.assertTrue(module.ThreadState(self.tmp / "state.json").has_engagement(key))
+        result = asyncio.run(self._dispatch(
+            hook, _FakeEvent("how does it store the credential?", message_id="m1")
+        ))
+        self.assertIn("direct", result["reason"])
+        self.assertEqual(self.prompts, [])
+        self.assertTrue(module.evaluations[0]["can_reply"])  # ever-engaged, despite the gap
+
     def test_busy_interrupt_mode_rewrites_instead_of_queueing_a_wake(self):
         """Busy session + ``busy_input_mode=interrupt`` (the live config): an
         approved direct reply must interrupt the running turn like tagging the
@@ -1766,18 +1796,23 @@ class PluginDispatchTest(unittest.TestCase):
         asyncio.run(self._dispatch(hook, _FakeEvent("margin fell 6 points")))
         self.assertIn("usual complete answer", self.wakes[-1])
 
-    def test_mode_prompt_when_window_expired(self):
+    def test_mode_reply_when_window_expired_engagement_is_evergreen(self):
+        """Superseded expiry behavior (was: prompt after the window): engagement
+        no longer expires with time, so an hour-old engagement still unlocks a
+        direct reply — humans return after gaps. Fresh threads (no prior
+        engagement) still get the prompt card; see the fresh-thread tests."""
         import time
 
         key = threads.thread_key("slack", "C0EXAMPLE0", "T1")
         (self.tmp / "state.json").write_text(json.dumps(
             {key: {"offers": 1, "engaged": 1, "last_offer": time.time() - 3600, "last_engaged": time.time() - 3600}}
         ))
-        _module, hook = self._load(direct_reply=0.9)
+        _module, hook = self._load(direct_reply=0.9, overrides={"reply_min_gap_seconds": 0})
         result = asyncio.run(self._dispatch(hook, _FakeEvent("what about Q4 burn?")))
-        self.assertIn("offering", result["reason"])
-        self.assertEqual(len(self.drafts), 1)
-        self.assertEqual(len(self.prompts), 1)
+        self.assertIn("direct", result["reason"])
+        self.assertEqual(len(self.drafts), 0)
+        self.assertEqual(len(self.prompts), 0)
+        self.assertEqual(len(self.wakes), 1)
 
     def test_users_talking_amongst_themselves_stays_silent_even_after_engagement(self):
         import time

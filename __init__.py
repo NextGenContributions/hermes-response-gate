@@ -164,7 +164,7 @@ def _note_root_engagement(
     the root ts, so without this mirror the next message in the thread sees no
     engagement, no bot activity, and ``can_reply=False`` — and gets a choice card
     mid-conversation. Bot-activity alone is not enough: ``has_recent_engagement``
-    and the model's ``assistant_recently_engaged`` both read the engaged stamps.
+    and the model's ``assistant_previously_engaged_in_thread`` both read the engaged stamps.
     """
     if _is_top_level(source, message_id):
         state.note_engaged(
@@ -898,11 +898,16 @@ def register(ctx):  # noqa: ANN001 - PluginContext
         seconds_since_bot_activity = state.seconds_since_bot_activity(key)
         if seconds_since_bot_activity is None:
             seconds_since_bot_activity = state.seconds_since_reply(key)
-        can_reply = state.has_recent_engagement(key, window=settings.reply_window_seconds) or (
-            settings.reply_window_seconds > 0
-            and seconds_since_bot_activity is not None
-            and seconds_since_bot_activity <= float(settings.reply_window_seconds)
+        can_reply = settings.reply_window_seconds > 0 and (
+            prior_engaged > 0 or seconds_since_bot_activity is not None
         )
+        # Engagement is evergreen: ``reply_window_seconds`` no longer expires it
+        # (0 remains the explicit off-switch for the direct-reply unlock). A
+        # human returning after an overnight gap to a thread the assistant has
+        # engaged in — or merely spoken in — is continuing that conversation;
+        # ``seconds_since_engaged`` is logged for audit but gates nothing. The
+        # prompt card remains the entry path for threads the assistant has
+        # never engaged in.
         # Transcript hint independent of the state stamps: when the recent
         # window is one human talking with the bot (nobody else recently), pass
         # that to the model as state evidence for its ``continuation`` answer.
